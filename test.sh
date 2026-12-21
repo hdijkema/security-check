@@ -7,10 +7,32 @@ if (( EUID != 0 )); then
     exec unshare -Ur bash "$PWD/test.sh"
 fi
 SCRIPT=$PWD/security-check.sh
+"$PWD/update.sh" --help >/dev/null
 # shellcheck source=/dev/null
 source "$SCRIPT"
 FIXTURE=$(mktemp -d)
 trap 'rm -rf -- "$FIXTURE"' EXIT
+(
+    # shellcheck source=/dev/null
+    source "$PWD/update.sh"
+    printf 'same\n' > "$FIXTURE/release-file"
+    cp "$FIXTURE/release-file" "$FIXTURE/installed-file"
+    SOURCES=("$FIXTURE/release-file")
+    TARGETS=("$FIXTURE/installed-file")
+    if release_differs; then
+        echo 'FAIL: identical release reported as changed'
+        exit 1
+    fi
+    printf 'changed\n' > "$FIXTURE/release-file"
+    release_differs
+    TARGETS=("$FIXTURE/missing-file")
+    release_differs
+    version_is_older 1.2 1.2.1
+    if version_is_older 1.2.1 1.2; then
+        echo 'FAIL: patch release reported as downgrade'
+        exit 1
+    fi
+)
 GENERATED=$FIXTURE/generated.conf
 "$PWD/configure.sh" --defaults --output "$GENERATED" >/dev/null
 [[ $(stat -c %a "$GENERATED") == 600 ]]
@@ -19,6 +41,53 @@ if "$PWD/configure.sh" --defaults --output "$GENERATED" > /dev/null 2>&1; then
     echo 'FAIL: configurator overwrote an existing file'
     exit 1
 fi
+DISCOVERED=$FIXTURE/discovered.conf
+"$PWD/configure.sh" --discover --defaults --output "$DISCOVERED" >/dev/null 2>&1
+bash -n "$DISCOVERED"
+INTERACTIVE=$FIXTURE/interactive.conf
+# Default interactive workflow: accept discovery and leave email empty.
+printf '\n\n' | "$PWD/configure.sh" --output "$INTERACTIVE" > "$FIXTURE/wizard-output" 2>&1
+cmp "$DISCOVERED" "$INTERACTIVE"
+grep -Fq 'Discovery summary' "$FIXTURE/wizard-output"
+grep -Fq 'Customize paths and advanced checks first?' "$FIXTURE/wizard-output"
+# Discover actual directives in a temporary web server configuration tree.
+WEB_FIXTURE=$FIXTURE/web-discovery
+mkdir -p "$WEB_FIXTURE/etc/apache2/sites-enabled" \
+    "$WEB_FIXTURE/etc/apache2/sites-available" "$WEB_FIXTURE/etc/apache/sites_enabled" \
+    "$WEB_FIXTURE/etc/nginx/conf.d" "$WEB_FIXTURE/data/www/site/public/uploads" \
+    "$WEB_FIXTURE/data/www/other-site" "$WEB_FIXTURE/opt/www/another-site" \
+    "$WEB_FIXTURE/opt/site root" "$WEB_FIXTURE/custom/site" "$WEB_FIXTURE/inactive"
+printf 'DocumentRoot "%s"\nDocumentRoot "%s"\n' \
+    "$WEB_FIXTURE/data/www/site/public" "$WEB_FIXTURE/data/www/site/public" \
+    > "$WEB_FIXTURE/etc/apache2/sites-available/example.conf"
+ln -s ../sites-available/example.conf "$WEB_FIXTURE/etc/apache2/sites-enabled/example"
+printf 'DocumentRoot "%s"\n' "$WEB_FIXTURE/inactive" \
+    > "$WEB_FIXTURE/etc/apache2/sites-available/disabled.conf"
+printf 'documentroot "%s"\n' "$WEB_FIXTURE/opt/site root" \
+    > "$WEB_FIXTURE/etc/apache/sites_enabled/legacy.conf"
+printf "root '%s';\nroot /;\nroot /nonexistent-example;\n" "$WEB_FIXTURE/custom/site" \
+    > "$WEB_FIXTURE/etc/nginx/conf.d/example.conf"
+(
+    # shellcheck source=/dev/null
+    source "$PWD/configure.sh"
+    discover_web_config "$WEB_FIXTURE"
+    contains "$WEB_FIXTURE/data/www/site/public" "${CONFIG_WEB_ROOTS[@]}"
+    contains "$WEB_FIXTURE/opt/site root" "${CONFIG_WEB_ROOTS[@]}"
+    contains "$WEB_FIXTURE/custom/site" "${CONFIG_WEB_ROOTS[@]}"
+    (( ${#CONFIG_WEB_ROOTS[@]} == 3 ))
+    contains "$WEB_FIXTURE/data/www/site/public/uploads" "${UPLOAD_ROOTS[@]}"
+    contains "$WEB_FIXTURE/data/www/other-site" "${COMMON_WEB_ROOTS[@]}"
+    contains "$WEB_FIXTURE/opt/www/another-site" "${COMMON_WEB_ROOTS[@]}"
+    (( ${#WEB_ROOTS[@]} == 5 ))
+    contains "$WEB_FIXTURE/etc/nginx" "${QUICK_APP_PATHS[@]}"
+)
+(
+    # shellcheck source=/dev/null
+    source "$DISCOVERED"
+    (( ${#ALLOWED_SSH_IPS[@]} == 0 ))
+    (( ${#ALLOWED_REMOTE_IPS[@]} == 0 ))
+    (( ${#EXCLUDE_PATHS[@]} == 0 ))
+)
 CONFIG=$FIXTURE/security.conf
 STATE=$FIXTURE/state
 LOG=$FIXTURE/log
@@ -62,6 +131,8 @@ SSH_UNITS=()
 GITEA_UNITS=()
 CHECK_TEMP=0
 CHECK_DPKG=0
+CHECK_UPDATES=0
+CHECK_CVE=0
 CONF
 chmod 600 "$CONFIG"
 # Mock unstable host-dependent inventory, keep real manifest hashing,

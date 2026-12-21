@@ -1,9 +1,9 @@
-# Testresultaten 1.1
+# Testresultaten 1.2.1
 
 Uitgevoerd in een Debian 13 (trixie) geïsoleerde werkomgeving
 op 21 december 2026.
 
-- Bash parsing: security-check.sh, configure.sh, install.sh, test.sh en security.conf.
+- Bash parsing: security-check.sh, configure.sh, update.sh, install.sh, test.sh en security.conf.
 - Functionaliteit: test.sh via unshare -Ur (tijdelijke testdirectory,
   geen echte host-root, geen wijziging productieconfig).
   - Geen approved baseline: check exit 2.
@@ -17,6 +17,18 @@ op 21 december 2026.
   - Fout in socketinventaris: geen incomplete kandidaat accepteren.
   - Onveilige configuratiepermissions: afwijzen.
   - Configurator: defaults genereren als mode 0600 en bestaand doel weigeren.
+  - Configurator: read-only discovery genereert een syntactisch geldige config;
+    allowlists en exclusions worden niet automatisch afgeleid.
+  - Configurator: synthetische Apache/nginx-documentroots, enabled-configsymlink,
+    paden met spaties, dubbele documentroots, uploadmap en aanvullende
+    /opt/www- en /data/www-locaties getest.
+  - Updatescript: helpinterface en Bash-syntax; geen live installatie/update
+    uitgevoerd in de geïsoleerde test.
+  - Updatescript: bestandvergelijking bij dezelfde versie, ontbrekend bestand
+    en versievergelijking met 1.2.1 getest.
+  - Pakketupdate- en CVE-controles zijn in de geïsoleerde functionaliteitstest
+    uitgeschakeld; geen echte APT-repositories, debsecan-feed of Ubuntu Pro API
+    bevraagd.
   - 1.1: allowlisted IPv4/IPv6 en inkomende verbinding op listener worden
     overgeslagen; niet-toegestane likely-outbound peer gemeld (mock ss).
   - 1.1: Apache logdirectory discovery, pad-deduplicatie, probe met 2xx en
@@ -33,7 +45,7 @@ op 21 december 2026.
 
 Beperkingen: socketinventaris en hostafhankelijke proces/accountchecks zijn
 gemockt in functionaliteitstest; geen echte SSH/Gitea/Apache logs, live MTA,
-productietimer, dpkg-scan of installatie op Gilgad getest. ShellCheck was
+productietimer, dpkg-scan of installatie op een productieserver getest. ShellCheck was
 niet geïnstalleerd. Geen formele security-audit of penetratietest.
 Ubuntu/Mint compatibiliteit gebaseerd op de gebruikte GNU/Bash/systemd
 interfaces, niet afzonderlijk op die distributies getest.

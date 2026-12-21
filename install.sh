@@ -5,7 +5,7 @@ umask 077
 export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 cd -- "$(dirname -- "${BASH_SOURCE[0]}")"
 (( EUID == 0 )) || { echo "Run as root" >&2; exit 2; }
-for c in bash find sort stat sha256sum readlink timeout flock ss journalctl dpkg grep diff cmp awk sed systemctl; do
+for c in bash find sort stat sha256sum readlink timeout flock ss journalctl dpkg apt-get grep diff cmp awk sed systemctl; do
     command -v "$c" >/dev/null || { echo "Missing dependency: $c" >&2; exit 2; }
 done
 targets=(/usr/local/sbin/security-check.sh /usr/local/sbin/security-check-configure /etc/security-check/security.conf /etc/logrotate.d/security-check)

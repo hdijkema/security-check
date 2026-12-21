@@ -1,5 +1,5 @@
 #!/bin/bash
-# security-check 1.1 -- local, read-only-oriented Linux intrusion detection.
+# security-check 1.2.1 -- local, read-only-oriented Linux intrusion detection.
 #
 # Purpose
 #   Compare security-relevant filesystem, account and listening-port state with
@@ -28,7 +28,7 @@ export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
 umask 077
 
 # Fixed installation paths. Tests override these after sourcing this file.
-VERSION=1.1
+VERSION=1.2.1
 CONFIG=/etc/security-check/security.conf
 STATE=/var/lib/security-check
 LOG=/var/log/security-check
@@ -76,6 +76,13 @@ SCAN_TIMEOUT=1800
 MAIL_TO=
 MAIL_REPEAT=0
 CHECK_DPKG=1
+CHECK_UPDATES=1
+APT_MAX_INDEX_AGE_HOURS=48
+UPDATE_MAX_LINES=200
+CHECK_CVE=0
+CVE_BACKEND=auto
+CVE_TIMEOUT=300
+CVE_MAX_LINES=500
 CHECK_TEMP=1
 CHECK_OUTBOUND=0
 OUTBOUND_MODE=all
@@ -109,13 +116,14 @@ read_config() {
     # shellcheck source=/dev/null
     CONFIG_HASH=$(sha256sum < "$CONFIG") || die "Cannot hash configuration"
     source "$CONFIG" || die "Configuration failed"
-    for v in SSH_LOOKBACK_MIN FULL_LOOKBACK_MIN SSH_FAIL_THRESHOLD LOG_TAIL_LINES WEB_MAX_BYTES SCAN_TIMEOUT UPLOAD_LOOKBACK_MIN UPLOAD_SAMPLE_BYTES APACHE_5XX_THRESHOLD; do
+    for v in SSH_LOOKBACK_MIN FULL_LOOKBACK_MIN SSH_FAIL_THRESHOLD LOG_TAIL_LINES WEB_MAX_BYTES SCAN_TIMEOUT UPLOAD_LOOKBACK_MIN UPLOAD_SAMPLE_BYTES APACHE_5XX_THRESHOLD APT_MAX_INDEX_AGE_HOURS UPDATE_MAX_LINES CVE_TIMEOUT CVE_MAX_LINES; do
         [[ ${!v} =~ ^[1-9][0-9]{0,8}$ ]] || die "Invalid numeric setting: $v"
     done
-    for v in MAIL_REPEAT CHECK_DPKG CHECK_TEMP CHECK_OUTBOUND APACHE_AUTO_LOGS UPLOAD_QUICK; do
+    for v in MAIL_REPEAT CHECK_DPKG CHECK_UPDATES CHECK_CVE CHECK_TEMP CHECK_OUTBOUND APACHE_AUTO_LOGS UPLOAD_QUICK; do
         [[ ${!v} == 0 || ${!v} == 1 ]] || die "Invalid switch: $v"
     done
     [[ $OUTBOUND_MODE == all || $OUTBOUND_MODE == likely-outbound ]] || die "Invalid OUTBOUND_MODE"
+    [[ $CVE_BACKEND == auto || $CVE_BACKEND == debsecan || $CVE_BACKEND == ubuntu-pro ]] || die "Invalid CVE_BACKEND"
     for p in "${QUICK_PATHS[@]}" "${FULL_PATHS[@]}" "${APP_PATHS[@]}" "${WEB_ROOTS[@]}" "${APACHE_LOGS[@]}" "${GITEA_LOGS[@]}" "${QUICK_APP_PATHS[@]}" "${WEB_CONFIG_PATHS[@]}" "${WEB_CODE_ROOTS[@]}" "${UPLOAD_ROOTS[@]}" "${APACHE_LOG_DIRS[@]}" "${APACHE_VHOST_DIRS[@]}" "$APACHE_DEFAULT_LOG_DIR"; do
         [[ $p == /* && $p != / ]] || die "Path must be absolute and not /: $p"
     done
@@ -543,6 +551,129 @@ package_check() {
     if [[ -s $WORK/dpkg ]]; then warn "dpkg -V reported changed/missing package files (including legitimate configuration changes)"; sed -n l "$WORK/dpkg"; fi
 }
 
+# Report pending APT actions using the existing local package indexes. The scan
+# never refreshes indexes or installs packages; stale indexes are called out so
+# an empty result cannot be mistaken for current security status.
+package_update_check() {
+    (( CHECK_UPDATES )) || return 0
+    local newest now age rc total security regular removals shown action_total
+    command -v apt-get >/dev/null 2>&1 || { err "Package update check enabled but apt-get is not installed"; return; }
+    if [[ ! -d /var/lib/apt/lists ]]; then
+        err "APT package indexes are unavailable"
+        return
+    fi
+    newest=$(find -P /var/lib/apt/lists -maxdepth 1 -type f -printf '%T@\n' 2>/dev/null | sort -nr | head -n 1)
+    if [[ -z $newest ]]; then
+        err "APT package indexes are empty; run apt update through normal maintenance"
+    else
+        newest=${newest%%.*}; now=$(date +%s); age=$(( (now - newest) / 3600 )); (( age < 0 )) && age=0
+        if (( age > APT_MAX_INDEX_AGE_HOURS )); then
+            warn "APT package indexes are approximately $age hours old (limit $APT_MAX_INDEX_AGE_HOURS); update results may be stale"
+        else
+            note "APT package indexes are approximately $age hours old"
+        fi
+    fi
+    timeout "$SCAN_TIMEOUT" apt-get -s -o Debug::NoLocking=1 dist-upgrade > "$WORK/apt-upgrade" 2> "$WORK/apt-upgrade.err"; rc=$?
+    if (( rc != 0 )); then
+        err "APT upgrade simulation failed (exit $rc)"
+        [[ ! -s $WORK/apt-upgrade.err ]] || sed -n "1,${UPDATE_MAX_LINES}{l}" "$WORK/apt-upgrade.err"
+        return
+    fi
+    grep -E '^Inst ' "$WORK/apt-upgrade" > "$WORK/apt-installs" || true
+    grep -E '^(Inst|Remv) ' "$WORK/apt-upgrade" > "$WORK/apt-actions" || true
+    total=$(wc -l < "$WORK/apt-installs")
+    security=$(grep -Eic '(security|Debian-Security|UbuntuESM)' "$WORK/apt-installs" || true)
+    regular=$(( total - security ))
+    removals=$(grep -Ec '^Remv ' "$WORK/apt-upgrade" || true)
+    if (( security )); then warn "$security pending package action(s) appear to come from a security/ESM repository"; fi
+    if (( regular )); then warn "$regular other pending package upgrade action(s)"; fi
+    if (( removals )); then warn "$removals package removal action(s) proposed by dist-upgrade simulation; review manually"; fi
+    if (( total == 0 && removals == 0 )); then
+        note "APT simulation reports no pending package upgrade actions"
+    else
+        sed -n "1,${UPDATE_MAX_LINES}{l}" "$WORK/apt-actions"
+        action_total=$(wc -l < "$WORK/apt-actions")
+        shown=$(sed -n "1,${UPDATE_MAX_LINES}p" "$WORK/apt-actions" | wc -l)
+        (( shown >= action_total )) || note "APT action report truncated at UPDATE_MAX_LINES=$UPDATE_MAX_LINES"
+    fi
+    if [[ -e /var/run/reboot-required ]]; then
+        warn "System reboot is required to complete installed updates"
+        if [[ -f /var/run/reboot-required.pkgs ]]; then
+            sed -n "1,${UPDATE_MAX_LINES}{l}" /var/run/reboot-required.pkgs
+        fi
+    else
+        note "No /var/run/reboot-required marker present"
+    fi
+}
+
+# Distribution-aware package vulnerability status. Do not compare upstream
+# versions ourselves: Debian and Ubuntu commonly backport security fixes while
+# retaining an older-looking upstream version. Both backends are report-only.
+os_release_value() {
+    local key=$1 value
+    value=$(sed -n "s/^${key}=//p" /etc/os-release | head -n 1) || return 1
+    value=${value#\"}; value=${value%\"}
+    value=${value#\'}; value=${value%\'}
+    printf '%s\n' "$value"
+}
+
+vulnerability_check() {
+    (( CHECK_CVE )) || return 0
+    local os_id= codename= backend=$CVE_BACKEND rc count shown
+    if [[ -r /etc/os-release ]]; then
+        os_id=$(os_release_value ID)
+        codename=$(os_release_value VERSION_CODENAME)
+    fi
+    if [[ $backend == auto ]]; then
+        if [[ $os_id == debian ]]; then
+            backend=debsecan
+        elif [[ $os_id == ubuntu ]]; then
+            backend=ubuntu-pro
+        else
+            err "No automatic CVE backend for derivative/unsupported OS id=$(quote "${os_id:-unknown}"); do not assume Debian/Ubuntu package status applies"
+            return
+        fi
+    fi
+
+    case $backend in
+        debsecan)
+            command -v debsecan >/dev/null 2>&1 || { err "CVE check enabled but debsecan is not installed"; return; }
+            [[ -n $codename ]] || { err "Cannot determine Debian VERSION_CODENAME for debsecan"; return; }
+            timeout "$CVE_TIMEOUT" debsecan --suite "$codename" --format summary > "$WORK/cve-report" 2> "$WORK/cve-error"; rc=$?
+            if (( rc != 0 )); then
+                err "debsecan failed (exit $rc); vulnerability data may be unavailable or stale"
+                [[ ! -s $WORK/cve-error ]] || sed -n "1,${CVE_MAX_LINES}{l}" "$WORK/cve-error"
+                return
+            fi
+            count=$(grep -Ec 'CVE-[0-9]{4}-[0-9]+' "$WORK/cve-report" || true)
+            if (( count )); then
+                warn "debsecan reports $count installed-package vulnerability entries; review urgency and fix availability"
+                sed -n "1,${CVE_MAX_LINES}{l}" "$WORK/cve-report"
+                shown=$(sed -n "1,${CVE_MAX_LINES}p" "$WORK/cve-report" | wc -l)
+                (( shown >= count )) || note "CVE report truncated at CVE_MAX_LINES=$CVE_MAX_LINES"
+            else
+                note "debsecan reports no known installed-package vulnerabilities for suite $codename"
+            fi;;
+        ubuntu-pro)
+            command -v pro >/dev/null 2>&1 || { err "CVE check enabled but Ubuntu Pro Client (pro) is not installed"; return; }
+            timeout "$CVE_TIMEOUT" pro security-status --format text > "$WORK/cve-report" 2> "$WORK/cve-error"; rc=$?
+            if (( rc != 0 )); then
+                err "pro security-status failed (exit $rc); security metadata may be unavailable or stale"
+                [[ ! -s $WORK/cve-error ]] || sed -n "1,${CVE_MAX_LINES}{l}" "$WORK/cve-error"
+                return
+            fi
+            # Canonical output varies by client version. Flag non-zero security
+            # update counts and always retain a bounded, escaped coverage report.
+            if grep -Eiq '(^|[^0-9])[1-9][0-9]*.*security updates?' "$WORK/cve-report"; then
+                warn "Ubuntu security status reports security updates requiring review"
+            else
+                note "Ubuntu security status returned no non-zero security-update count"
+            fi
+            sed -n "1,${CVE_MAX_LINES}{l}" "$WORK/cve-report";;
+    esac
+    note "CVE scope covers distribution packages only; review containers, vendored code and application dependencies separately"
+}
+
 # ---------------------------------------------------------------------------
 # Check orchestration, reporting and command-line interface
 # ---------------------------------------------------------------------------
@@ -565,7 +696,7 @@ run_check() {
     outbound
     application_logs
     upload_scan "$type"
-    if [[ $type == full ]]; then webshells; web_code_permissions; package_check; fi
+    if [[ $type == full ]]; then webshells; web_code_permissions; package_check; package_update_check; vulnerability_check; fi
     say "SUMMARY warnings=$WARN errors=$ERROR"
     if (( ERROR )); then return 2; elif (( WARN )); then return 1; else return 0; fi
 }

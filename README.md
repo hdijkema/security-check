@@ -1,4 +1,4 @@
-# Linux security-check 1.1
+# Linux security-check 1.2.1
 
 Herbruikbare, lokale detectiescanner voor Debian, Ubuntu en Linux Mint met Bash,
 GNU coreutils/findutils, systemd en dpkg. Het pakket installeert geen agents,
@@ -33,6 +33,7 @@ Belangrijkste bestanden in deze bronmap:
 |---|---|
 | `security-check.sh` | Scanner, baselinebeheer en command-line-interface |
 | `configure.sh` | Veilige configurator die uitsluitend een nieuw bestand maakt |
+| `update.sh` | Gecontroleerde update met private back-up en automatische rollback |
 | `security.conf` | Voorbeeldconfiguratie; wordt als vertrouwde Bash gesourced |
 | `install.sh` | Eenmalige, niet-overschrijvende installatie |
 | `systemd/` | Quick/full services en timers |
@@ -41,14 +42,14 @@ Belangrijkste bestanden in deze bronmap:
 | `TEST-RESULTS.md` | Vastgelegde testdekking en beperkingen |
 | `SECURITY.md` | Privé meldproces en ondersteunde versies |
 
-Documentnavigatie: [incidentrespons](#1-bij-een-vermoedelijk-incident-gilgad),
+Documentnavigatie: [incidentrespons](#1-bij-een-vermoedelijk-incident),
 [installatie](#2-installatie-op-een-vertrouwde-server),
 [configuratie](#3-configuratie), [baseline](#4-eerste-gebruik-en-baseline),
 [periodiek gebruik](#5-periodieke-uitvoering), [controledekking](#7-controleverdeling),
 [exitcodes](#8-exitcodes), [testen](#9-testen-en-updates) en
 [publiceren op GitHub](#11-publiceren-op-github).
 
-## 1. Bij een vermoedelijk incident (Gilgad)
+## 1. Bij een vermoedelijk incident
 
 Installeer of voer dit pakket niet zomaar uit op een systeem waarop nog een
 onderzoek moet plaatsvinden. Beperk eerst de blootstelling via een vertrouwd
@@ -79,7 +80,7 @@ Bronnen:
 Pak het archief uit als gewone gebruiker, inspecteer de broncode en voer de
 installatie uit als root vanuit de uitgepakte directory:
 
-    tar -xzf security-check-1.1.tar.gz
+    tar -xzf security-check-1.2.1.tar.gz
     cd security-check
     less security-check.sh
     sudo -i
@@ -127,15 +128,46 @@ overschrijft nooit een bestaand bestand en wijzigt de actieve configuratie niet:
     sudo install -o root -g root -m 0600 /tmp/security.conf.new /etc/security-check/security.conf
 
 Vanuit de bronmap gebruik je `./configure.sh` in plaats van
-`security-check-configure`. Met `--defaults` wordt zonder vragen een conservatief
+`security-check-configure`. De interactieve wizard inventariseert standaard de
+omgeving en toont de gevonden paden. Druk op Enter bij de vraag over
+het aanpassen van geavanceerde instellingen om de voorgestelde instellingen te
+gebruiken. Daarna kun je een optioneel e-mailadres opgeven. Kies `yes` om extra
+paden en opties handmatig in te stellen. Met `--no-discover` sla je de
+inventarisatie over. Met `--defaults` wordt zonder vragen een conservatief
 sjabloon gemaakt, bijvoorbeeld voor geautomatiseerde tests. Controleer altijd de
 paden, accounts, IP-allowlists en mailinstelling vóór installatie. Een nieuwe
 configuratie verandert de gescande scope en vereist daarom een nieuwe, handmatig
 beoordeelde kandidaatbaseline; keur nooit automatisch opnieuw goed.
 
-### Gilgad (Gitea)
+`--discover` doet een read-only inventarisatie van lokaal aantoonbare Apache- en
+nginx-documentroots, gangbare webdirectories onder `/var/www`, `/srv/www`,
+`/opt/www` en `/data/www`,
+bestaande gebruikelijke uploaddirectories, Apache-logpaden,
+Gitea-configuratie/logs/unit en Apache/PHP-FPM-serviceaccounts. De wizard leest
+`/etc/apache2/apache2.conf`, `sites-enabled` en `conf-enabled`, ook de
+alternatieve locatie `/etc/apache/sites_enabled`, en
+`/etc/nginx/nginx.conf`, `sites-enabled` en `conf.d`. De expliciete
+`DocumentRoot`- en `root`-directieven krijgen voorrang boven geschatte paden
+uit gangbare webdirectories. De wizard toont beide groepen afzonderlijk en
+vermijdt overlappende directoryvoorstellen. Symlink-documentroots worden
+naar hun bestaande doel vertaald. Bestaande `/etc/nginx` en `/etc/apache`
+worden voorgesteld voor de snelle integriteitscontrole. Het leest alleen
+letterlijke paden uit configuratietekst en voert Apache-, nginx- of Gitea-config
+niet uit. Gevonden waarden zijn voorstellen: controleer of alle vhosts, aliases,
+containers, afzonderlijke mounts en afwijkende paden werkelijk gedekt zijn.
+Ook inactieve sites kunnen bij de gangbare webdirectories worden gevonden.
+De automatische logdetectie is gericht op Apache-logbestanden.
 
-    APP_PATHS+=(/data/gitea/gitea /data/gitea/custom/conf)
+De configurator leidt bewust geen SSH- of netwerkallowlists af uit historische
+of actieve verbindingen, maakt geen automatische exclusions en bestempelt geen
+directory vanzelf als immutable code. Zulke conclusies vereisen een bewuste
+trustbeslissing en kunnen bij automatisch invullen een aanval legitimeren of
+dekking uitschakelen. `--discover --defaults` maakt zonder vragen een bestand met
+alleen de veilig inventariseerbare voorstellen.
+
+### Gitea
+
+    APP_PATHS+=(/srv/gitea/gitea /srv/gitea/custom/conf)
     GITEA_UNITS=(gitea.service)
 
 Verifieer de unitnaam, binary, config en logpaden met:
@@ -146,7 +178,7 @@ Verifieer de unitnaam, binary, config en logpaden met:
 
 Als Gitea naar een afzonderlijk bestand logt, voeg het echte pad toe:
 
-    GITEA_LOGS=(/data/gitea/log/gitea.log)
+    GITEA_LOGS=(/srv/gitea/log/gitea.log)
 
 Dit laatste is een voorbeeld, geen vastgesteld pad. Voeg eventuele
 custom templates/hookdirectories expliciet toe aan APP_PATHS. Voeg niet blind
@@ -156,7 +188,7 @@ controleert geen PAT's of gebruikersrechten op applicatieniveau. Controleer
 Gitea-admins, SSH keys, tokenlijsten, repositoryrechten en auditgegevens apart
 via een vertrouwde beheeromgeving.
 
-### Apache/PHP (ook Perlman)
+### Apache/PHP
 
     apache2ctl -S
     grep -R -E '^[[:space:]]*(DocumentRoot|CustomLog|ErrorLog)' /etc/apache2
@@ -175,9 +207,9 @@ reverse proxies hebben per server verschillende opbouw. In 1.1 worden
 Actieve logs in /var/log/apache2 worden automatisch gezocht. Controleer alle
 vhosts, inclusief afwijkende loglocaties, handmatig tegen de configuratie.
 
-### Trac en overige eigen software
+### Overige applicaties
 
-    APP_PATHS+=(/opt/trac /opt/rws /data/trac/proj/conf)
+    APP_PATHS+=(/opt/example-app /srv/example-app/config)
 
 Gebruik bestaande code-/configpaden, geen volledige datadirectories.
 QUICK_PATHS kan uitgebreid worden met kritieke bestanden die sneller gecontroleerd
@@ -328,6 +360,8 @@ want het script kan zichzelf niet betrouwbaar bewaken.
 | SUID/SGID bestanden per SUID_ROOTS | nee | ja |
 | PHP-patternscan | nee | ja |
 | dpkg -V | nee | ja |
+| Achterstallige APT-updates, stale index en reboot-required | nee | ja |
+| Optionele vendor-aware CVE-/security-statuscontrole | nee | ja |
 
 Hashes zijn SHA-256. Manifest registreert bestandstype, modus, numerieke
 eigenaar/groep, escaped pad, hash bij normaal bestand en hash van symlinkdoel.
@@ -389,6 +423,39 @@ controleert beschikbare lokale pakketchecksums, inclusief passende
 configuratieverschillen; niet alle bestanden hebben checksums. Geen
 onafhankelijke verificatie tegen ondertekende pakketarchieven.
 
+Pakketupdates: `CHECK_UPDATES=1` (standaard) voert tijdens de full scan een
+read-only `apt-get -s dist-upgrade` uit tegen de reeds aanwezige APT-indexen.
+Het meldt vermoedelijke security/ESM-updates, overige upgrades, voorgestelde
+removals, een stale/lege index en `/var/run/reboot-required`. Het voert bewust
+geen `apt update` uit: repositorytoegang en onderhoudsvensters horen bij regulier
+patchbeheer. Een recente index is dus noodzakelijk voor een bruikbare uitslag.
+De herkomstclassificatie is gebaseerd op APT-simulatietekst en blijft een
+heuristiek; beoordeel de volledige pakketregels. Stel de maximale indexleeftijd
+in met `APT_MAX_INDEX_AGE_HOURS`.
+
+CVE-status: zet `CHECK_CVE=1` alleen nadat de passende distributietool aanwezig
+en getest is. `CVE_BACKEND=auto` gebruikt op Debian `debsecan` met de codenaam
+uit `/etc/os-release`; installeer dit desgewenst vooraf met `apt install
+debsecan`. Op Ubuntu gebruikt het `pro security-status`. Beide kunnen actuele
+externe securitymetadata nodig hebben. De controle installeert of repareert
+niets. Debsecan rapporteert CVE-regels voor geïnstalleerde distributiepakketten;
+Ubuntu Pro rapporteert security-updates en supportdekking, niet noodzakelijk een
+volledige CVE-lijst. Vendor backports worden zo beter verwerkt dan met een eigen
+upstream-versievergelijking.
+
+Automatische backendselectie geldt alleen wanneer `/etc/os-release` exact Debian
+of Ubuntu vermeldt. Voor Linux Mint en andere afgeleiden weigert `auto` bewust:
+hun pakketversies en securitystatus mogen niet zonder meer als Debian of Ubuntu
+worden beoordeeld. De APT-update-, indexleeftijd- en rebootcontrole blijft daar
+wel beschikbaar. Gebruik voor CVE-status op een afgeleide distributie een door
+die distributie ondersteunde feed/tool of een apart gevalideerde scanner.
+
+Deze controle dekt geen containers, handmatig geïnstalleerde binaries, vendored
+libraries of dependencies uit bijvoorbeeld Composer, npm, pip, Go of Cargo.
+Gebruik daarvoor passende SBOM-/lockfile-scanners en correleer resultaten met de
+werkelijke runtime en vendoradvisories. Een lege CVE-uitvoer is geen bewijs dat
+de gehele omgeving vrij van bekende kwetsbaarheden is.
+
 SCAN_TIMEOUT begrenst per find-opdracht en dpkg -V; niet elk individueel
 hashproces. Systemd begrenst de totale looptijd (45 min / 6 uur).
 Systeemwijzigingen tijdens een scan kunnen een inconsistente momentopname
@@ -410,7 +477,7 @@ Een exitcode 0 is geen veiligheidscertificaat.
 
 Voer de geïsoleerde test op een vertrouwde testmachine uit:
 
-    for f in security-check.sh configure.sh install.sh test.sh; do bash -n "$f"; done
+    for f in security-check.sh configure.sh update.sh install.sh test.sh; do bash -n "$f"; done
     ./test.sh
 
 Voor niet-root gebruikt het testscript unshare -Ur, als user namespaces zijn
@@ -419,22 +486,37 @@ Het maakt tijdelijke fixtures, mockt socketinventaris en bepaalde hostchecks,
 en verstuurt geen echte e-mail. Zie TEST-RESULTS.md voor uitgevoerde tests
 en beperkingen.
 
-Bij een scriptupdate: timers uitzetten, wachten tot scan gereed is, backup
-van huidige bron/config en baselines maken, nieuw script inspecteren
-en handmatig installeren met install -o root -g root -m 0755. Configbestand
-niet overschrijven; als nodig met vi aanpassen. Unitbestanden na review
-handmatig vervangen, systemctl daemon-reload. Baselineformaat kan bij een
-toekomstige versie wijzigen; controleer en keur niet automatisch goed.
+Voer een update uit vanuit een uitgepakte en vooraf gecontroleerde release:
 
-## 10. NVKH-profiel en nieuwe controles in 1.1
+    sudo ./update.sh --dry-run
+    sudo ./update.sh
+
+Het updatescript controleert Bash-syntax, systemd-units, versienummer en de
+compatibiliteit van de bestaande configuratie. Het stopt alleen de timers,
+weigert door te gaan zolang een scanservice actief is en vervangt scanner,
+configurator, units en logrotate-configuratie atomair. De actieve configuratie,
+state, kandidaten, baseline en logs worden niet vervangen. Vooraf wordt onder
+`/var/lib/security-check/update-backups/` een private rollback-back-up gemaakt;
+bij een fout worden de vorige bestanden automatisch teruggezet.
+
+Bij een gelijk versienummer vergelijkt de updater de bronbestanden met de
+geïnstalleerde bestanden. Verschillen worden geïnstalleerd en een identieke
+installatie wordt als actueel gemeld. Een downgrade wordt standaard geweigerd.
+Met `--force` kun je identieke bestanden opnieuw installeren of een downgrade
+uitvoeren na expliciete review. Met `--leave-stopped` blijven eerder actieve timers na
+een geslaagde update uit. Controleer na iedere update `--quick` en `--full` tegen
+de bestaande baseline. Baselineformaten kunnen in een toekomstige versie
+wijzigen; maak en keur nooit automatisch een vervangende baseline goed.
+
+## 10. Voorbeeldprofiel en webcontroles uit 1.1
 
 Gebruik hetzelfde script op iedere host, maar stel lokale paden en accounts in.
-Hieronder alleen voorbeelden; dit zijn niet de vastgestelde NVKH-paden:
+Hieronder staan uitsluitend fictieve voorbeeldpaden:
 
     vi /etc/security-check/security.conf
 
     WEB_ROOTS=(/data/www/example)
-    APP_PATHS+=(/opt/nvkh)
+    APP_PATHS+=(/opt/example-app)
     QUICK_APP_PATHS+=(/data/www/example/config)
     WEB_CODE_ROOTS=(/data/www/example/src /data/www/example/vendor)
     WEB_SERVICE_USERS=(www-data)
@@ -545,9 +627,9 @@ maakt het script niet automatisch veilig of geaudit.
 
 Doe vóór een publieke release minimaal het volgende:
 
-- Verwijder of generaliseer interne host-, project- en organisatienamen zoals
-  Gilgad, Perlman en NVKH als die niet openbaar horen te zijn. Controleer ook de
-  volledige Git-historie; alleen de huidige bestanden opschonen is onvoldoende.
+- Controleer vóór publicatie op interne host-, project- en organisatienamen.
+  Controleer daarbij ook de volledige Git-historie; alleen de huidige bestanden
+  opschonen is onvoldoende.
 - Kies en voeg een `LICENSE` toe. Voor dit project is **Apache License 2.0** een
   passende eerste keuze: permissief, met expliciete patentlicentie en behoud van
   copyright-/licentieteksten. MIT is korter en eenvoudiger als die patentclausules
