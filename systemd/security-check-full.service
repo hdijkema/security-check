@@ -1,0 +1,12 @@
+[Unit]
+Description=Security check (full)
+
+[Service]
+Type=oneshot
+User=root
+UMask=0077
+ExecStart=/usr/local/sbin/security-check.sh --full
+SuccessExitStatus=1 75
+Nice=15
+IOSchedulingClass=idle
+TimeoutStartSec=6h

@@ -1,0 +1,11 @@
+[Unit]
+Description=Run quick security check every 15 minutes
+
+[Timer]
+OnCalendar=*:0/15
+Persistent=true
+RandomizedDelaySec=30s
+Unit=security-check-quick.service
+
+[Install]
+WantedBy=timers.target
