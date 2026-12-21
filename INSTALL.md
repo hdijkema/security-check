@@ -43,6 +43,49 @@ Once you are happy with the settings, replace the default configuration.
 sudo install -o root -g root -m 0600 /etc/security-check/security-new.ini /etc/security-check/security.ini
 ```
 
+### Optional Postfix sender rewriting
+
+If your relay requires an approved sender address, check the local sender
+in the mail log (the `from=<...>` entry for the alert) and inspect Postfix:
+
+```sh
+sudo postconf sender_canonical_maps
+sudo postconf -m | grep -x hash
+```
+
+This example assumes an empty `sender_canonical_maps` setting and support
+for `hash`. If a map is already configured, update it using its existing
+format and rebuild procedure. Preserve existing rules.
+
+Run `sudoedit /etc/postfix/sender_canonical` and add a line like this,
+replacing both addresses with the actual local sender and approved sender:
+
+```text
+root@server.example.org    alerts@example.org
+```
+
+This also affects other mail from the same address. Avoid a broad rule
+such as `root` or `@server.example.org`.
+
+Build the lookup table and query it with your local sender address:
+
+```sh
+sudo postmap hash:/etc/postfix/sender_canonical
+sudo postmap -q 'root@server.example.org' hash:/etc/postfix/sender_canonical
+```
+
+If the query returns the approved address, enable the map and reload Postfix:
+
+```sh
+sudo postconf -e 'sender_canonical_maps = hash:/etc/postfix/sender_canonical'
+sudo postfix check && sudo postfix reload
+```
+
+Repeat the build and query after editing the table. Check the sender in
+the mail log and the received message on the next alert. See the
+[Postfix address rewriting guide](https://www.postfix.org/ADDRESS_REWRITING_README.html)
+for other map types and rewriting options.
+
 ## 3. Run your first scan
 
 ```bash

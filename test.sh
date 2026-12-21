@@ -145,6 +145,8 @@ printf '\n\n' | "$PWD/configure.sh" --output "$INTERACTIVE" > "$FIXTURE/wizard-o
 cmp "$DISCOVERED" "$INTERACTIVE"
 grep -Fq 'Discovery summary' "$FIXTURE/wizard-output"
 grep -Fq 'Customize paths and advanced checks first?' "$FIXTURE/wizard-output"
+printf '\nadmin@example.org\ny\n' | "$PWD/configure.sh" --output "$FIXTURE/mail.ini" > "$FIXTURE/mail-output" 2>&1
+grep -qx 'MAIL_ATTACH=1' "$FIXTURE/mail.ini"
 # Discover actual directives in a temporary web server configuration tree.
 WEB_FIXTURE=$FIXTURE/web-discovery
 mkdir -p "$WEB_FIXTURE/etc/apache2/sites-enabled" \
@@ -243,6 +245,10 @@ my $fixture = shift;
 $CONFIG = "$fixture/security.ini";
 $STATE = "$fixture/state";
 $LOG = "$fixture/log";
+*open_mail = sub {
+    open my $mail, '>', "$fixture/mail" or die $!;
+    return $mail;
+};
 *home_paths = sub { () };
 *accounts = *processes = sub {};
 $ENV{PATH} = "$fixture/bin:$ENV{PATH}";
@@ -270,6 +276,17 @@ has() { grep -Fq -- "$1" "$FIXTURE/result" || { cat "$FIXTURE/result"; echo "FAI
 ) 9>"$STATE/lock"
 run 2 --quick
 has 'No approved baseline'
+cp "$CONFIG" "$FIXTURE/no-mail.ini"
+printf '\nMAIL_TO=admin@example.org\nMAIL_REPEAT=1\n' >> "$CONFIG"
+run 2 --quick
+grep -q '^Subject:' "$FIXTURE/mail"
+if grep -q 'attachment' "$FIXTURE/mail"; then exit 1; fi
+printf 'MAIL_ATTACH=1\n' >> "$CONFIG"
+run 2 --quick
+grep -q '^Content-Disposition: attachment; filename="security-check-quick.txt"' "$FIXTURE/mail"
+awk '/^Content-Transfer-Encoding: base64/{body=1; next} /^--/{body=0} body' "$FIXTURE/mail" |
+    base64 -d | cmp - "$FIXTURE/result"
+mv "$FIXTURE/no-mail.ini" "$CONFIG"
 run 0 --candidate
 has 'Not approved'
 id=$(awk '/^Candidate:/ {print $2}' "$FIXTURE/result")

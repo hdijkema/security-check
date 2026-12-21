@@ -6,6 +6,7 @@ use feature 'say';
 use Digest::SHA qw(sha256_hex);
 use Fcntl qw(:flock :mode O_RDONLY O_NOFOLLOW O_NONBLOCK);
 use File::Temp;
+use MIME::Base64 qw(encode_base64);
 use POSIX qw(strftime _exit);
 use Sys::Hostname;
 use Cwd 'abs_path';
@@ -153,6 +154,7 @@ sub defaults {
         SCAN_TIMEOUT => 1800,
         MAIL_TO => '',
         MAIL_REPEAT => 0,
+        MAIL_ATTACH => 0,
         CHECK_DPKG => 1,
         CHECK_UPDATES => 1,
         APT_MAX_INDEX_AGE_HOURS => 48,
@@ -223,7 +225,7 @@ sub load_config {
             APT_MAX_INDEX_AGE_HOURS UPDATE_MAX_LINES CVE_TIMEOUT CVE_MAX_LINES)) {
         fail("Invalid numeric setting: $_") unless $cfg{$_} =~ /\A[1-9][0-9]{0,8}\z/;
     }
-    for (qw(MAIL_REPEAT CHECK_DPKG CHECK_UPDATES CHECK_CVE CHECK_TEMP CHECK_OUTBOUND APACHE_AUTO_LOGS UPLOAD_QUICK)) {
+    for (qw(MAIL_REPEAT MAIL_ATTACH CHECK_DPKG CHECK_UPDATES CHECK_CVE CHECK_TEMP CHECK_OUTBOUND APACHE_AUTO_LOGS UPLOAD_QUICK)) {
         fail("Invalid switch: $_") unless $cfg{$_} =~ /\A[01]\z/;
     }
     fail('Invalid OUTBOUND_MODE') unless $cfg{OUTBOUND_MODE} =~ /\A(all|likely-outbound)\z/;
@@ -804,6 +806,11 @@ sub check {
     return $errors ? 2 : $warnings ? 1 : 0;
 }
 
+sub open_mail {
+    open my $mail, '|-', '/usr/sbin/sendmail', '-t', '-oi' or fail('Mail notification failed');
+    return $mail;
+}
+
 sub notify_mail {
     my ($status, $type, $report) = @_;
     return unless length $cfg{MAIL_TO};
@@ -817,9 +824,27 @@ sub notify_mail {
     local $SIG{PIPE} = 'IGNORE';
     my $name = hostname();
     $name =~ s/[\r\n]//g;
-    open my $mail, '|-', '/usr/sbin/sendmail', '-t', '-oi' or fail('Mail notification failed');
-    print $mail "To: $cfg{MAIL_TO}\nSubject: security-check $name $type status=$status\n",
-        "Content-Type: text/plain; charset=UTF-8\n\nReview root-only report on host $name: $LOG/audit.log\n";
+    my $mail = open_mail();
+    print $mail "To: $cfg{MAIL_TO}\nSubject: security-check $name $type status=$status\n";
+    my $boundary = "security-check-$$";
+    if ($cfg{MAIL_ATTACH}) {
+        print $mail "MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=\"$boundary\"\n\n--$boundary\n";
+    }
+    print $mail "Content-Type: text/plain; charset=UTF-8\n\nReview root-only report on host $name: $LOG/audit.log\n";
+    if ($cfg{MAIL_ATTACH}) {
+        print $mail "\n--$boundary\nContent-Type: text/plain; charset=UTF-8\n",
+            "Content-Disposition: attachment; filename=\"security-check-$type.txt\"\n",
+            "Content-Transfer-Encoding: base64\n\n";
+        seek $fh, 0, 0 or fail('Cannot rewind report');
+        my $buffer;
+        while (1) {
+            my $bytes = read $fh, $buffer, 57 * 128;
+            defined $bytes or fail('Cannot read report');
+            last unless $bytes;
+            print $mail encode_base64($buffer) or fail('Mail notification failed');
+        }
+        print $mail "--$boundary--\n";
+    }
     close $mail or fail('Mail notification failed');
     write_file($file, $digest);
 }

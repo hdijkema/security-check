@@ -551,6 +551,7 @@ Configure a single recipient in the active configuration.
 
 ```ini
 MAIL_TO=admin@example.org
+MAIL_ATTACH=0
 MAIL_REPEAT=0
 ```
 
@@ -560,9 +561,18 @@ alerts are suppressed separately for quick and full scans until their
 warning/error/diff content changes or the scan returns to a clear state.
 Set `MAIL_REPEAT=1` to receive every alerting scan.
 
+The configurator asks for the recipient and whether to attach the report.
+The local mail transfer agent sets the sender address. If your relay requires
+a specific sender, see [Configure Postfix sender rewriting](INSTALL.md#optional-postfix-sender-rewriting)
+for a `sender_canonical_maps` example.
+
 Email contains the hostname, scan mode, exit status and local report path.
-The detailed results stay in the private logs. Mail acceptance by the local
-MTA does not guarantee delivery.
+By default, detailed results stay on the host. Set `MAIL_ATTACH=1` to attach
+the current scan report as a `.txt` file to each alert. Earlier audit log
+entries are excluded. Reports may contain sensitive data, so enable this
+only for a trusted mailbox and mail route.
+
+Mail acceptance by the local MTA does not guarantee delivery.
 
 The installer uses the following locations.
 

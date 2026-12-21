@@ -11,7 +11,7 @@ $ENV{LC_ALL} = 'C';
 
 our %settings = (
     GITEA_UNITS => ['gitea.service'], WEB_SERVICE_USERS => ['www-data'],
-    CHECK_OUTBOUND => 0, OUTBOUND_MODE => 'likely-outbound', MAIL_TO => '',
+    CHECK_OUTBOUND => 0, OUTBOUND_MODE => 'likely-outbound', MAIL_TO => '', MAIL_ATTACH => 0,
     CHECK_DPKG => 1, CHECK_UPDATES => 1, CHECK_CVE => 0, CHECK_TEMP => 1,
     APACHE_AUTO_LOGS => 1, UPLOAD_QUICK => 1,
 );
@@ -265,6 +265,8 @@ sub wizard {
     print STDERR "Email is optional and requires a working local sendmail-compatible mail transfer agent.\n";
     $settings{MAIL_TO} = prompt('Single notification email address [empty]: ');
     fail('Invalid email address') unless $settings{MAIL_TO} =~ /^(?:[\w.%+-]+@[a-zA-Z0-9.-]+)?$/a;
+    $settings{MAIL_ATTACH} = yes('Attach the current scan report (may contain sensitive data)?', 0)
+        if length $settings{MAIL_TO};
 }
 
 sub main {
@@ -356,6 +358,7 @@ UPLOAD_QUICK=VALUE
 
 # Optional email destination. MAIL_REPEAT=0 suppresses unchanged repeat alerts.
 MAIL_TO=VALUE
+MAIL_ATTACH=VALUE
 MAIL_REPEAT=0
 
 # Only these account names may legitimately have numeric UID 0.
