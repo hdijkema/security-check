@@ -1,661 +1,720 @@
-# Linux security-check 1.2.1
+# security-check
 
-Herbruikbare, lokale detectiescanner voor Debian, Ubuntu en Linux Mint met Bash,
-GNU coreutils/findutils, systemd en dpkg. Het pakket installeert geen agents,
-quarantaineert niets, stopt geen processen en wijzigt geen applicatiegegevens.
-Het schrijft wel eigen private werkbestanden, baselines, logs en, indien
-ingeschakeld, notificatiestatus. Het verwijdert uitsluitend zijn eigen tijdelijke
-werkbestanden. Logrotate roteert het eigen logbestand.
+**A lightweight Linux security monitoring tool for system administrators.**
 
-**Dit is een signaleringsmiddel, geen garantie dat een systeem schoon is.**
+security-check monitors changes to important system files, accounts, listening
+ports and application code. It also checks for suspicious processes, web
+application activity and overdue updates, with optional distribution-specific
+vulnerability reporting.
 
-## Snel overzicht
+The tool is designed for Debian, Ubuntu and Linux Mint systems using Bash,
+systemd and APT. It runs locally as root and can be scheduled with systemd
+timers. Findings are reported in a private audit log and, optionally, by email.
 
-`security-check.sh` maakt een inventaris van beveiligingsrelevante bestanden,
-accounts, groepen en luisterende poorten en vergelijkt die met een handmatig
-goedgekeurde baseline. Daarnaast voert het heuristische controles uit op onder
-meer processen, SSH-, Apache- en Gitea-logs, uploads, PHP-code, SUID/SGID-files
-en lokale dpkg-metadata. De scanner signaleert alleen; de beheerder onderzoekt
-en handelt zelf.
+The current version is **1.2.1**, licensed under the [Apache License 2.0](LICENSE).
 
-De normale levenscyclus is:
+## Contents
 
-1. Installeer en configureer op een aantoonbaar vertrouwde host.
-2. Maak met `--candidate` een volledige kandidaatbaseline.
-3. Beoordeel die met `--review` en bij voorkeur ook op een aparte beheerhost.
-4. Keur exact het beoordeelde digest goed met `--approve`.
-5. Draai `--quick` ieder kwartier en `--full` dagelijks via de timers.
-6. Onderzoek exitcode 1; behandel exitcode 2 als een onvolledige controle.
+- [Getting started](#getting-started)
+- [Configuration](#configuration)
+- [Creating a trusted baseline](#creating-a-trusted-baseline)
+- [Running checks and reading results](#running-checks-and-reading-results)
+- [Scheduled monitoring](#scheduled-monitoring)
+- [What is checked](#what-is-checked)
+- [Application-specific configuration](#application-specific-configuration)
+- [Package updates and CVEs](#package-updates-and-cves)
+- [Email notifications and logs](#email-notifications-and-logs)
+- [Updating security-check](#updating-security-check)
+- [Security model and limitations](#security-model-and-limitations)
+- [Testing and support](#testing-and-support)
 
-Belangrijkste bestanden in deze bronmap:
+## Getting started
 
-| Bestand | Functie |
+### Requirements
+
+- A trusted Debian-family Linux system with Bash, GNU coreutils and findutils,
+  systemd, dpkg and APT.
+- Root privileges for installation and scanning.
+- A local sendmail-compatible mail transfer agent if email alerts are wanted.
+- Optional distribution-specific tools for vulnerability reporting.
+
+The isolated functional tests were originally run in a Debian 13 environment.
+Ubuntu and Linux Mint compatibility is based on the interfaces used by the
+scripts. See [test results](TEST-RESULTS.md) for the actual test coverage.
+
+If you suspect that the host has already been compromised, read
+[Security model and limitations](#security-model-and-limitations) before
+installing or running the tool.
+
+### 1. Install
+
+Clone the repository as an ordinary user and inspect the source before running
+it with elevated privileges. Use a reviewed release or commit for production
+systems.
+
+```bash
+git clone https://github.com/hdijkema/security-check.git
+cd security-check
+less security-check.sh
+less install.sh
+
+sudo apt install bash coreutils findutils grep sed gawk diffutils util-linux iproute2 logrotate
+sudo ./install.sh
+```
+
+The installer creates the necessary directories, copies the scanner and
+configuration wizard, and installs the systemd units and logrotate
+configuration. Enable the timers after configuring and approving a baseline.
+The installer refuses to overwrite an existing installation. For an
+existing installation, use the [update procedure](#updating-security-check).
+
+### 2. Discover and configure the system
+
+Run the interactive configuration wizard. It automatically inventories the
+local system and suggests web roots, application files, upload directories,
+log locations and service accounts.
+
+```bash
+sudo security-check-configure --output /etc/security-check/security-new.conf
+sudo less /etc/security-check/security-new.conf
+sudo bash -n /etc/security-check/security-new.conf
+```
+
+Press Enter at the question about advanced settings to accept the suggested
+configuration. You can then optionally enter an email address. Choose
+`yes` to customize the settings interactively.
+
+After reviewing the generated configuration, install it as the active
+configuration.
+
+```bash
+sudo install -o root -g root -m 0600 \
+  /etc/security-check/security-new.conf \
+  /etc/security-check/security.conf
+```
+
+Choose a different output filename if the proposed file already exists. The
+wizard only creates new files.
+
+### 3. Run the initial checks
+
+```bash
+sudo security-check.sh --quick
+sudo security-check.sh --full
+```
+
+Before a baseline has been approved, both commands report a missing baseline
+and exit with status 2. Their heuristic checks still run. Investigate the
+results, verify the host independently and follow the
+[baseline approval procedure](#creating-a-trusted-baseline).
+
+### 4. Establish a baseline
+
+Follow the [baseline approval procedure](#creating-a-trusted-baseline) to
+create a candidate inventory, verify its contents and approve its exact digest.
+
+### 5. Enable periodic checks
+
+Once you have approved a trusted baseline, enable the timers.
+
+```bash
+sudo systemctl enable --now security-check-quick.timer security-check-full.timer
+systemctl list-timers 'security-check-*'
+```
+
+The quick check runs every 15 minutes. The full check runs daily at approximately
+03:07 local time.
+
+## Configuration
+
+The active configuration is stored in `/etc/security-check/security.conf`.
+It is a Bash file executed by a root process. Keep it root-owned with mode
+`0600` and restrict its contents to trusted code.
+
+Use the wizard to generate a proposal or edit the existing configuration
+directly.
+
+```bash
+sudoedit /etc/security-check/security.conf
+```
+
+The [example configuration](security.conf) documents the available settings.
+For complete defaults, see [security-check.sh](security-check.sh). Arrays can
+be assigned with `NAME=(...)` or extended with `NAME+=(...)`. Boolean
+settings accept `0` to disable a check or `1` to enable it.
+
+### Automatic discovery
+
+The wizard normally starts with local, read-only discovery. From the source
+directory, run `./configure.sh` instead of the installed
+`security-check-configure` command.
+
+| Wizard option | Behavior |
 |---|---|
-| `security-check.sh` | Scanner, baselinebeheer en command-line-interface |
-| `configure.sh` | Veilige configurator die uitsluitend een nieuw bestand maakt |
-| `update.sh` | Gecontroleerde update met private back-up en automatische rollback |
-| `security.conf` | Voorbeeldconfiguratie; wordt als vertrouwde Bash gesourced |
-| `install.sh` | Eenmalige, niet-overschrijvende installatie |
-| `systemd/` | Quick/full services en timers |
-| `security-check.logrotate` | Rotatie van het private auditlog |
-| `test.sh` | Geïsoleerde functionele test met tijdelijke fixtures |
-| `TEST-RESULTS.md` | Vastgelegde testdekking en beperkingen |
-| `SECURITY.md` | Privé meldproces en ondersteunde versies |
+| `--output FILE` | Required destination for the proposed configuration |
+| `--discover` | Include locally discovered values (the interactive default) |
+| `--no-discover` | Skip discovery and configure manually |
+| `--defaults` | Generate a template without questions |
+| `--discover --defaults` | Generate discovered settings without questions |
+| `--help` | Display usage information |
 
-Documentnavigatie: [incidentrespons](#1-bij-een-vermoedelijk-incident),
-[installatie](#2-installatie-op-een-vertrouwde-server),
-[configuratie](#3-configuratie), [baseline](#4-eerste-gebruik-en-baseline),
-[periodiek gebruik](#5-periodieke-uitvoering), [controledekking](#7-controleverdeling),
-[exitcodes](#8-exitcodes), [testen](#9-testen-en-updates) en
-[publiceren op GitHub](#11-publiceren-op-github).
+Discovery checks literal `DocumentRoot` directives in Apache configuration and
+`root` directives in nginx configuration. It examines the standard files and
+enabled configuration directories under `/etc/apache2` and `/etc/nginx`,
+including Apache's alternative `/etc/apache/sites_enabled` location.
 
-## 1. Bij een vermoedelijk incident
+It also looks for websites under `/var/www`, `/srv/www`, `/opt/www` and
+`/data/www`, as well as common default document roots. Explicitly configured
+document roots take priority over overlapping directory guesses. Symlinked
+document roots are resolved to their existing targets. Common upload
+directories, Apache logs, Gitea installations and web/PHP service accounts are
+also suggested.
 
-Installeer of voer dit pakket niet zomaar uit op een systeem waarop nog een
-onderzoek moet plaatsvinden. Beperk eerst de blootstelling via een vertrouwd
-beheerkanaal, bewaar relevante externe logs, schijf- en zo nodig vluchtige
-gegevens volgens je incidentprocedure. Installeren, lezen en draaien van
-processen kan sporen veranderen. Gebruik bij vermoedelijke root-compromittering
-een vertrouwde offline herstelomgeving, vergelijk software met authentieke
-distributiepakketten en overweeg herinstallatie/herstel vanaf vertrouwde bronnen.
-Roteer relevante geheimen vanaf een schoon systeem na de containment.
+Review both the configured document roots and additional directory suggestions.
+Discovery uses a simple static parser, so custom includes, variable
+expansions, aliases, containers and unusual site layouts may need manual
+configuration. Common directories may contain inactive sites. Automatic log
+discovery currently targets Apache logs.
 
-De huidige toestand vastleggen als kandidaat is **niet** hetzelfde als haar
-vertrouwen. Een hash van een reeds gemanipuleerd bestand blijft een geldige hash.
-Bewaar de goedgekeurde manifesten, kandidaat-ID en SHA-256 extern op een
-afzonderlijk beveiligde beheerhost; kopieer ook de logs naar centrale opslag.
-Een aanvaller met rootrechten kan alle lokale controles, hashes, logboeken,
-executables en e-mailnotificaties manipuleren. Maak geen automatische baseline
-van een verdachte host.
+The wizard leaves SSH and remote peer allowlists, exclusions and immutable
+code roots for the administrator to configure.
 
-Bronnen:
-- CISA, Are You Compromised? https://www.cisa.gov/sites/default/files/FactSheets/NCCIC%20ICS_FactSheet_AreYouCompromised_S508C.pdf
-- CISA, Cybersecurity Incident & Vulnerability Response Playbooks:
-  https://www.cisa.gov/sites/default/files/2023-01/federal_government_cybersecurity_incident_and_vulnerability_response_playbooks_508c_5.pdf
-- Debian dpkg-hulpmiddelen: lokaal pakketmetadata is geen onafhankelijke
-  betrouwbaarheidsbron; zie ook https://manpages.debian.org/stretch/debsums/debsums.1.en.html
+### Which paths should I include?
 
-## 2. Installatie op een vertrouwde server
+The defaults already cover critical system configuration and scheduled tasks,
+SSH keys, `/etc/apache2`, `/etc/php`, `/usr/local` and `/boot`. Add
+application-specific files when needed.
 
-Pak het archief uit als gewone gebruiker, inspecteer de broncode en voer de
-installatie uit als root vanuit de uitgepakte directory:
+| Setting | What to configure |
+|---|---|
+| `APP_PATHS` | Application binaries, source code and stable configuration for full integrity checks |
+| `QUICK_APP_PATHS` | Critical custom paths that should also be checked every 15 minutes |
+| `WEB_CONFIG_PATHS` | Web server and runtime configuration included in quick checks |
+| `WEB_ROOTS` | Actual website directories for integrity and PHP pattern checks |
+| `WEB_CODE_ROOTS` | Code directories expected to be read-only for web service accounts |
+| `WEB_SERVICE_USERS` | The actual web server and PHP runtime accounts |
+| `UPLOAD_ROOTS` | Directories containing user-uploaded files |
+| `SUID_ROOTS` | Filesystems to inspect for SUID and SGID files |
+| `EXCLUDE_PATHS` | Explicit exclusions from integrity and applicable web scans |
+| `UPLOAD_EXCLUDE_PATHS` | Exclusions specific to upload scanning |
 
-    tar -xzf security-check-1.2.1.tar.gz
-    cd security-check
-    less security-check.sh
-    sudo -i
+For example, an application installed outside the standard system paths may
+need these additions.
 
-Ga na sudo -i terug naar de uitgepakte directory (gebruik het werkelijke pad):
+```bash
+APP_PATHS+=(/opt/example-app)
+QUICK_APP_PATHS+=(/opt/example-app/config)
+```
 
-    cd /pad/naar/security-check
-    apt install bash coreutils findutils grep sed gawk diffutils util-linux iproute2 logrotate
-    ./install.sh
+Prefer stable application code and configuration over entire databases,
+repository stores, caches or frequently changing data trees. Missing manifest
+paths are recorded as `MISSING`. A missing configured web or upload directory
+produces a scan error.
 
-Op een al verdachte server geldt paragraaf 1: geen pakketinstallatie vóór
-evidence preservation. Er worden geen timers gestart door het installatiescript.
-De installer weigert bestaande destinations te overschrijven. Bij een onderbroken
-installatie eerst de gedeeltelijke installatie inspecteren; niet blind opnieuw
-uitvoeren.
+Paths must be absolute. Ordinary scan roots cannot be `/`. File traversal
+stays within each configured root's filesystem, so separately mounted
+directories need their own entries. For example, include an additional
+filesystem in the SUID inventory with `SUID_ROOTS=(/ /data)` if appropriate.
 
-Geïnstalleerd:
+Exclusion patterns use GNU find's `-path` glob syntax. Excluding a directory
+itself prunes its entire subtree during manifest and PHP scans. The dedicated
+upload scan uses its own exclusions. Temporary-file checks match exclusions
+against the discovered file paths. SUID/SGID scanning is independent of these
+exclusions. Keep exclusions narrow because they reduce coverage.
 
-    /usr/local/sbin/security-check.sh
-    /usr/local/sbin/security-check-configure
-    /etc/security-check/security.conf
-    /etc/systemd/system/security-check-{quick,full}.{service,timer}
-    /etc/logrotate.d/security-check
-    /var/lib/security-check/
-    /var/log/security-check/audit.log   (ontstaat bij eerste controle/approval)
+## Creating a trusted baseline
 
-De configuratie is een door root beheerd Bash-bestand (0600); schrijf hier alleen
-vertrouwde code. De state- en logdirectories zijn root-owned 0700. De uitvoer
-kan gevoelige metadata bevatten (IP's, accountnamen, bestandsnamen en hashes).
-Maak logdirectory noch baseline publiek toegankelijk.
+A baseline is a saved inventory of expected files, accounts and listening
+ports. Future scans compare their observations against that inventory.
 
-## 3. Configuratie
+Create a candidate only after establishing that the host and its configuration
+are trustworthy.
 
-    vi /etc/security-check/security.conf
+```bash
+sudo security-check.sh --candidate
+```
 
-In de meegeleverde configuratie staan alle voorbeelden als commentaar. Stel de
-werkelijke paden in voordat je een kandidaat maakt.
+Record the candidate ID and SHA-256 digest printed by the command. Inspect the
+candidate using the actual ID.
 
-Je kunt ook interactief een nieuwe configuratie laten genereren. De configurator
-overschrijft nooit een bestaand bestand en wijzigt de actieve configuratie niet:
+```bash
+sudo security-check.sh --review CANDIDATE_ID | less
+```
 
-    security-check-configure --output /tmp/security.conf.new
-    less /tmp/security.conf.new
-    bash -n /tmp/security.conf.new
-    sudo install -o root -g root -m 0600 /tmp/security.conf.new /etc/security-check/security.conf
+The first review displays the manifest inventory. Subsequent reviews show
+differences from the currently approved baseline. Compare the inventory with
+known-good configuration management, trusted software and backups from a
+verified clean period.
 
-Vanuit de bronmap gebruik je `./configure.sh` in plaats van
-`security-check-configure`. De interactieve wizard inventariseert standaard de
-omgeving en toont de gevonden paden. Druk op Enter bij de vraag over
-het aanpassen van geavanceerde instellingen om de voorgestelde instellingen te
-gebruiken. Daarna kun je een optioneel e-mailadres opgeven. Kies `yes` om extra
-paden en opties handmatig in te stellen. Met `--no-discover` sla je de
-inventarisatie over. Met `--defaults` wordt zonder vragen een conservatief
-sjabloon gemaakt, bijvoorbeeld voor geautomatiseerde tests. Controleer altijd de
-paden, accounts, IP-allowlists en mailinstelling vóór installatie. Een nieuwe
-configuratie verandert de gescande scope en vereist daarom een nieuwe, handmatig
-beoordeelde kandidaatbaseline; keur nooit automatisch opnieuw goed.
+Keep an independent copy of the candidate and approval digest on a separate,
+secured administration host. The candidate bundle is stored under
+`/var/lib/security-check/candidates/CANDIDATE_ID/`. To verify its digest from
+inside the copied candidate directory, use the following exact file order.
 
-`--discover` doet een read-only inventarisatie van lokaal aantoonbare Apache- en
-nginx-documentroots, gangbare webdirectories onder `/var/www`, `/srv/www`,
-`/opt/www` en `/data/www`,
-bestaande gebruikelijke uploaddirectories, Apache-logpaden,
-Gitea-configuratie/logs/unit en Apache/PHP-FPM-serviceaccounts. De wizard leest
-`/etc/apache2/apache2.conf`, `sites-enabled` en `conf-enabled`, ook de
-alternatieve locatie `/etc/apache/sites_enabled`, en
-`/etc/nginx/nginx.conf`, `sites-enabled` en `conf.d`. De expliciete
-`DocumentRoot`- en `root`-directieven krijgen voorrang boven geschatte paden
-uit gangbare webdirectories. De wizard toont beide groepen afzonderlijk en
-vermijdt overlappende directoryvoorstellen. Symlink-documentroots worden
-naar hun bestaande doel vertaald. Bestaande `/etc/nginx` en `/etc/apache`
-worden voorgesteld voor de snelle integriteitscontrole. Het leest alleen
-letterlijke paden uit configuratietekst en voert Apache-, nginx- of Gitea-config
-niet uit. Gevonden waarden zijn voorstellen: controleer of alle vhosts, aliases,
-containers, afzonderlijke mounts en afwijkende paden werkelijk gedekt zijn.
-Ook inactieve sites kunnen bij de gangbare webdirectories worden gevonden.
-De automatische logdetectie is gericht op Apache-logbestanden.
+```bash
+sha256sum host config.sha256 quick.tsv ports.tsv accounts.tsv full.tsv privileged.tsv | sha256sum
+```
 
-De configurator leidt bewust geen SSH- of netwerkallowlists af uit historische
-of actieve verbindingen, maakt geen automatische exclusions en bestempelt geen
-directory vanzelf als immutable code. Zulke conclusies vereisen een bewuste
-trustbeslissing en kunnen bij automatisch invullen een aanval legitimeren of
-dekking uitschakelen. `--discover --defaults` maakt zonder vragen een bestand met
-alleen de veilig inventariseerbare voorstellen.
+Once you have independently verified the candidate, approve its exact digest.
+
+```bash
+sudo security-check.sh --approve CANDIDATE_ID REVIEWED_SHA256
+sudo security-check.sh --status
+sudo security-check.sh --quick
+sudo security-check.sh --full
+```
+
+Replace the two placeholders with the reviewed ID and digest. Approval checks
+the candidate's digest, machine identity and configuration hash before
+atomically changing the active baseline reference.
+
+Candidates are retained until the administrator removes them. There is no
+automatic approval or baseline retention policy. The candidate format is
+bound to the host's `/etc/machine-id` and the configuration used to create it.
+
+## Running checks and reading results
+
+| Command | Purpose |
+|---|---|
+| `security-check.sh --quick` | Run the frequent security checks |
+| `security-check.sh --full` | Run all enabled checks |
+| `security-check.sh --candidate` | Create a full candidate inventory |
+| `security-check.sh --review ID` | Inspect a candidate or its differences |
+| `security-check.sh --approve ID SHA256` | Approve the reviewed candidate |
+| `security-check.sh --status` | Show the active baseline and available candidates |
+| `security-check.sh --help` | Show the command-line interface |
+
+All commands except `--help` require root. Checks print a report containing
+`INFO`, `WARN` and `ERROR` messages followed by a summary.
+
+| Exit status | Meaning |
+|---|---|
+| `0` | The requested command completed successfully, or a scan reported no findings |
+| `1` | The scan completed with warnings that require review |
+| `2` | An error or incomplete check, including an invalid or missing baseline |
+| `75` | The operation was skipped because another scan holds the lock |
+
+A successful `--review` returns 0 even when differences are present. Systemd
+accepts exit statuses 1 and 75 for the scan services, so inspect their reports
+as well as their service status.
+
+Investigate unexpected findings in context. A change to an SSH key, a new
+listening port, a script in an upload directory or a changed package file
+deserves attention. Planned software updates and normal application activity
+can also generate warnings.
+
+### Planned maintenance and baseline changes
+
+Run a check before maintenance, apply the intended changes, and run another
+check afterwards. Compare the reported differences with the changes you
+expected. Create and approve a new candidate only after verifying them. Keep
+the previous approved baseline and its digest separately.
+
+Configuration changes also affect the approved scope. Review the new scope and
+create a new candidate after verifying the host. A damaged or modified
+baseline needs investigation and recovery from an independently trusted copy.
+
+## Scheduled monitoring
+
+The included systemd timers use the following schedule.
+
+| Timer | Schedule | Random delay |
+|---|---|---|
+| `security-check-quick.timer` | Every 15 minutes | Up to 30 seconds |
+| `security-check-full.timer` | Daily at 03:07 local time | Up to 5 minutes |
+
+Persistent timers catch up on a missed calendar trigger after the system
+returns online. The services use a shared lock to avoid overlapping scans.
+Quick scans skip immediately if the lock is held, and full scans wait for up
+to 15 minutes. The systemd time limits are 45 minutes for quick scans and
+6 hours for full scans. Both run with reduced CPU and I/O priority.
+
+Use these commands to inspect timers and run or inspect a service.
+
+```bash
+systemctl list-timers 'security-check-*'
+sudo systemctl start security-check-quick.service
+sudo journalctl -u security-check-quick.service -n 100 --no-pager
+sudo journalctl -u security-check-full.service -n 100 --no-pager
+```
+
+To pause scheduled checks for maintenance, disable both timers and wait for
+any active scan to finish.
+
+```bash
+sudo systemctl disable --now security-check-quick.timer security-check-full.timer
+```
+
+Re-enable the timers when maintenance is complete. Monitor missed or skipped
+runs and service timeouts as part of normal operations.
+
+## What is checked
+
+| Check | Quick | Full |
+|---|---|---|
+| Accounts, groups, unexpected UID 0 accounts | Yes | Yes |
+| Critical file hashes and metadata, SSH keys, sudo and PAM configuration | Yes | Yes |
+| Cron, local systemd units, startup and persistence paths | Yes | Yes |
+| Listening TCP and UDP endpoints | Yes | Yes |
+| Optional established TCP peer allowlist | Yes | Yes |
+| Processes running from temporary directories, memfd or deleted executables | Yes | Yes |
+| Executable files in temporary directories | Yes | Yes |
+| SSH and Gitea journal entries | Last 20 min | Last 25 h |
+| Apache and Gitea text logs | Last 2,000 lines | Last 2,000 lines |
+| Apache/PHP configuration and custom quick paths | Yes | Yes |
+| Upload directory checks | Recent files and all symlinks | All files |
+| Extended system and application file integrity | | Yes |
+| SUID/SGID inventory | | Yes |
+| PHP webshell pattern checks | | Yes |
+| Web application code write permissions | | Yes |
+| Local package verification (`dpkg -V`) | | Yes |
+| Pending APT updates, index age and reboot marker | | Yes |
+| Optional distribution vulnerability report | | Yes |
+
+The time windows and limits shown are the defaults. Optional checks require
+the corresponding configuration or backend.
+
+### File integrity
+
+Manifests store escaped paths, file types, permission modes, numeric owner
+and group IDs, SHA-256 hashes of regular files and hashes of symlink targets.
+They omit file contents, password hashes and directory modification times.
+Files that change during hashing can cause an incomplete snapshot. File
+creation, deletion and modification appear in the baseline diff.
+
+The SUID/SGID check records paths and metadata on each configured filesystem.
+The contents of those files are hashed when they also fall within an
+integrity manifest root.
+
+### Accounts, SSH and network activity
+
+Successful root SSH logins are reported. With a non-empty
+`ALLOWED_SSH_IPS` array, successful logins from other addresses also produce
+warnings. Failed-login detection counts journal messages, with a default
+threshold of 20 over the configured lookback window. Check that the configured
+`SSH_UNITS` actually contain authentication messages on your system.
+
+An optional established TCP peer check can be enabled once you know which
+peers are expected.
+
+```bash
+CHECK_OUTBOUND=1
+OUTBOUND_MODE=likely-outbound
+ALLOWED_REMOTE_IPS=(192.0.2.10 2001:db8::10)
+```
+
+Use exact numeric IP addresses. The `all` mode includes incoming connections.
+The `likely-outbound` mode skips connections whose local port also appears in
+the listening inventory. This classification is a heuristic based on a
+socket snapshot. An empty peer allowlist flags all non-loopback peers within the
+selected mode. Review process and socket information when investigating.
+
+```bash
+sudo ss -lntup
+sudo ss -ntp state established
+ps -eo user,pid,ppid,comm
+```
+
+## Application-specific configuration
+
+All paths below are examples. Substitute the actual directories, accounts and
+log files used by your applications.
+
+### Web servers and PHP applications
+
+```bash
+WEB_ROOTS=(/data/www/example/public)
+QUICK_APP_PATHS+=(/data/www/example/config)
+WEB_CODE_ROOTS=(/data/www/example/src /data/www/example/vendor)
+WEB_SERVICE_USERS=(www-data)
+UPLOAD_ROOTS=(/data/www/example/public/uploads)
+
+APACHE_LOG_DIRS=(/data/log/apache2)
+APACHE_LOGS=(/var/log/apache2/example-access.log)
+```
+
+With `APACHE_AUTO_LOGS=1` (the default), security-check discovers active log
+files in `/var/log/apache2`. Add custom log directories and individual log
+files where necessary. Discovery recognizes common log filenames and excludes
+usual rotated or compressed logs. The scan inspects the last
+`LOG_TAIL_LINES` lines of each selected log.
+
+The scanner also examines trusted virtual-host configuration files in
+`/etc/apache2/sites-enabled` and additional `APACHE_VHOST_DIRS`. It reports
+explicit log paths outside its coverage. Set `APACHE_DEFAULT_LOG_DIR` to
+match the actual Apache log directory when using `${APACHE_LOG_DIR}` paths.
+Relative paths, piped logs, arbitrary variables and custom includes need
+manual review.
+
+Apache common/combined access-log formats enable additional reporting of
+suspicious requests with a 2xx response and excessive 5xx responses. The
+default 5xx threshold is 50 per log tail. These patterns indicate activity to
+investigate and can also occur during legitimate requests or application
+errors. See the [Apache log documentation](https://httpd.apache.org/docs/current/en/logs.html#virtualhost).
+
+The daily PHP scan looks for suspicious use of dynamic execution, request
+parameters and obfuscation in PHP-like files. Files above `WEB_MAX_BYTES`
+(default 2 MiB) are skipped and counted in the report.
+
+### Upload directories and code permissions
+
+The upload scan checks for script-like names, server control files such as
+`.htaccess` and `.user.ini`, executable permission bits, symlinks and PHP
+opening tags in the first `UPLOAD_SAMPLE_BYTES` bytes of regular files
+(default 64 KiB), including files with non-PHP extensions.
+
+Quick checks sample files whose modification or change time falls within
+`UPLOAD_LOOKBACK_MIN` (30 minutes by default). Symlinks are always reported.
+Full checks inspect files of all ages. Set `UPLOAD_QUICK=0` if traversing a
+large upload tree is too expensive for frequent scans.
+
+If expected upload activity creates too many integrity differences, you can
+exclude that specific upload directory from the baseline while keeping its
+dedicated scan enabled.
+
+```bash
+EXCLUDE_PATHS+=('/data/www/example/public/uploads')
+UPLOAD_ROOTS=(/data/www/example/public/uploads)
+```
+
+Use `UPLOAD_EXCLUDE_PATHS` only for intentional gaps in upload monitoring.
+
+The daily immutable-code check reports regular files and directories that are
+writable through ordinary Unix mode bits by a configured web service account
+or everyone. Include only code that should be read-only during normal
+operation. Applications may legitimately require writable cache, session and
+data directories.
 
 ### Gitea
 
-    APP_PATHS+=(/srv/gitea/gitea /srv/gitea/custom/conf)
-    GITEA_UNITS=(gitea.service)
+```bash
+APP_PATHS+=(/srv/gitea/gitea /srv/gitea/custom/conf)
+GITEA_UNITS=(gitea.service)
+GITEA_LOGS=(/srv/gitea/log/gitea.log)
+```
 
-Verifieer de unitnaam, binary, config en logpaden met:
+Verify the actual systemd unit and log configuration before enabling these paths.
 
-    systemctl cat gitea.service
-    systemctl status gitea.service
-    journalctl -u gitea.service -n 50
+```bash
+systemctl cat gitea.service
+systemctl status gitea.service
+sudo journalctl -u gitea.service -n 50
+```
 
-Als Gitea naar een afzonderlijk bestand logt, voeg het echte pad toe:
+Include custom executable code, hooks and templates where appropriate.
+Gitea's database, access tokens, users and repository permissions require
+separate application-level review.
 
-    GITEA_LOGS=(/srv/gitea/log/gitea.log)
+## Package updates and CVEs
 
-Dit laatste is een voorbeeld, geen vastgesteld pad. Voeg eventuele
-custom templates/hookdirectories expliciet toe aan APP_PATHS. Voeg niet blind
-de hele repository-, upload-, database- of backupdirectory toe: die zijn groot
-en veranderen voortdurend. De scanner leest geen Gitea-database of API,
-controleert geen PAT's of gebruikersrechten op applicatieniveau. Controleer
-Gitea-admins, SSH keys, tokenlijsten, repositoryrechten en auditgegevens apart
-via een vertrouwde beheeromgeving.
+### Pending package updates
 
-### Apache/PHP
+The full scan enables the APT check by default.
 
-    apache2ctl -S
-    grep -R -E '^[[:space:]]*(DocumentRoot|CustomLog|ErrorLog)' /etc/apache2
+```bash
+CHECK_UPDATES=1
+APT_MAX_INDEX_AGE_HOURS=48
+UPDATE_MAX_LINES=200
+```
 
-Vul daarna per server bijvoorbeeld in:
+It simulates `apt-get -s dist-upgrade` using the existing local package
+indexes and reports pending package actions, likely security or ESM updates,
+proposed removals and a reboot requirement marker when present.
 
-    WEB_ROOTS=(/var/www/html /data/www/example)
-    APACHE_LOGS=(/var/log/apache2/access.log /var/log/apache2/example-access.log)
+The index age is estimated from local APT list file timestamps. Empty or stale
+indexes are reported. Repository classification is based on simulation output
+and may be incomplete. Maintain current package indexes and apply appropriate
+security updates through your normal maintenance procedure.
 
-Neem relevante vhost access- en errorlogs op als dat zinvol is. /etc/apache2 en
-/etc/php worden standaard via /etc in de dagelijkse baseline opgenomen.
-Lege WEB_ROOTS/APACHE_LOGS betekenen dat desbetreffende controle niet actief is.
-De scanner bepaalt de webroots niet automatisch: virtual hosts, aliases en
-reverse proxies hebben per server verschillende opbouw. In 1.1 worden
-/etc/apache2 en /etc/php daarnaast standaard in de snelle baseline opgenomen.
-Actieve logs in /var/log/apache2 worden automatisch gezocht. Controleer alle
-vhosts, inclusief afwijkende loglocaties, handmatig tegen de configuratie.
+### Optional vulnerability reporting
 
-### Overige applicaties
+Enable this after installing and testing the appropriate distribution tool.
 
-    APP_PATHS+=(/opt/example-app /srv/example-app/config)
+```bash
+CHECK_CVE=1
+CVE_BACKEND=auto
+CVE_TIMEOUT=300
+CVE_MAX_LINES=500
+```
 
-Gebruik bestaande code-/configpaden, geen volledige datadirectories.
-QUICK_PATHS kan uitgebreid worden met kritieke bestanden die sneller gecontroleerd
-moeten worden. Ontbrekende paden worden als MISSING geregistreerd, dus controleer
-of dat verwacht is vóór goedkeuring. WEB_ROOTS die ontbreken leveren ERROR op.
-
-### Exclusions
-
-    EXCLUDE_PATHS=('/var/www/html/cache' '/var/www/html/uploads/thumbnails')
-
-Dit zijn GNU find -path patronen, geen reguliere expressies. Een exact
-directorypad snoeit de gehele subtree bij manifest- en webshellscans.
-Gebruik geen uitsluitingen voor schrijfbare PHP-code of uploads waarin PHP
-kan worden uitgevoerd. Voor de tijdelijke executable-scan worden alleen
-gelijkwaardige padpatronen toegepast op gevonden bestanden: gebruik daar
-'/tmp/bekende-cache/*' indien noodzakelijk. Privileged file scan wordt niet
-door deze exclusions beperkt. Uitsluitingen verlagen de dekking.
-
-Symlinks worden niet gevolgd door find; target en metadata worden geregistreerd.
-Geef het werkelijke doelpad apart op als het onderzocht moet worden.
-Find blijft per root binnen één bestandssysteem (-xdev); voor afzonderlijke
-mountpoints expliciet een extra root toevoegen, bijvoorbeeld:
-
-    SUID_ROOTS=(/ /data)
-
-Neem ook afzonderlijk gemounte webroots en codepaden expliciet op. Bind mounts
-op hetzelfde bestandssysteem kunnen wél worden bezocht.
-
-## 4. Eerste gebruik en baseline
-
-Eerst heuristieken draaien (zonder baseline verwacht exit 2, maar controles
-vinden wel plaats):
-
-    security-check.sh --quick
-    security-check.sh --full
-
-Maak pas na eigen onderzoek een kandidaat:
-
-    security-check.sh --candidate
-
-Dit levert bijvoorbeeld (fictieve waarden) een ID en SHA-256 op.
-Gebruik de werkelijke waarden uit de uitvoer. Inspecteer de kandidaat:
-
-    security-check.sh --review KANDIDAAT_ID | less
-
-Vergelijk bij de eerste kandidaat de manifesten met vertrouwde software,
-configuratiebeheer en documentatie/backups uit een aantoonbaar schone periode.
-Een afwezigheid van heuristische waarschuwingen is geen goedkeuring.
-
-Bewaar de kandidaat extern via een vertrouwde beheerhost; controleer de
-bestandshashes en het bundeldigest op een schoon systeem. Het bundeldigest is
-SHA-256 van de zes vaste manifest-/metadatafiles plus accounts.tsv, in deze
-volgorde en met GNU sha256sum bestandsregels:
-
-    cd /var/lib/security-check/candidates/KANDIDAAT_ID
-    sha256sum host config.sha256 quick.tsv ports.tsv accounts.tsv full.tsv privileged.tsv | sha256sum
-
-Als je de kandidaat echt vertrouwt, keur precies deze versie goed:
-
-    security-check.sh --approve KANDIDAAT_ID SHA256_UIT_REVIEW
-    security-check.sh --status
-    security-check.sh --quick
-    security-check.sh --full
-
-De goedkeuring schrijft atomair de actieve kandidaat-ID en het gecontroleerde
-digest. De oude kandidaten blijven staan. Er is geen auto-approve, ook niet
-na een pakketupgrade. Elke kandidaat is hostgebonden via /etc/machine-id.
-Het configuratiebestand wordt gehasht; gewijzigde configuratie na het maken
-van een kandidaat verhindert goedkeuring. Pas configuratie dus niet midden
-in een controle aan.
-
-Bij geplande updates: eerst controle, dan update, controle opnieuw, maak pas
-na verificatie een nieuwe kandidaat, review de diff en keur die expliciet
-goed. Leg vast wat de reden is. Verwijder verouderde kandidaten desgewenst
-handmatig na externe archivering; er is geen automatische retentie van baselines.
-Bij een beschadigde actieve baseline: onderzoek eerst; herstel een gecontroleerde
-externe kandidaat of keur expliciet een eerder onafhankelijk vertrouwde
-kandidaat met het juiste digest en de juiste configuratie goed.
-
-## 5. Periodieke uitvoering
-
-Na acceptatie van de configuratie en baseline:
-
-    systemctl enable --now security-check-quick.timer security-check-full.timer
-    systemctl list-timers 'security-check-*'
-    systemctl start security-check-quick.service
-    journalctl -u security-check-quick.service -n 100 --no-pager
-    tail -n 100 /var/log/security-check/audit.log
-
-Quick: ieder kwartier met maximaal 30 seconden spreiding.
-Full: dagelijks om 03:07 lokale servertijd met maximaal vijf minuten spreiding.
-Persistent=true haalt een gemiste kalendertrigger in; het voert niet alle
-gemiste triggers opnieuw uit. Beide gebruiken flock tegen overlap. Full
-wacht maximaal 15 minuten op een bestaande check, quick slaat direct over.
-Controleer gemiste/overgeslagen runs of time-outs in journal/systemd.
-De systemd-services draaien met lage CPU-/I/O-prioriteit; geen sandboxing die
-/netlink, /proc of de te inspecteren filesystems afschermt.
-
-Timers tijdelijk uitzetten voor onderhoud:
-
-    systemctl disable --now security-check-quick.timer security-check-full.timer
-
-Dit stopt alleen de timers, niet noodzakelijk een al lopende scan.
-
-## 6. E-mail en logging
-
-Configureer één ontvanger in security.conf:
-
-    MAIL_TO=beheer@example.org
-    MAIL_REPEAT=0
-
-Er is een lokaal sendmail-compatibel MTA nodig (bijvoorbeeld reeds aanwezige
-Postfix). Het script configureert deze niet. Test je mailroute apart, vanaf een
-vertrouwd systeem. Voor een verdachte host gebruik liever out-of-band monitoring
-en communicatie. MAIL_TO leeg = uitschakelen.
-
-Mail wordt gestuurd bij exit 1 of 2. Bij MAIL_REPEAT=0 wordt dezelfde reeks
-waarschuwingsregels en diffregels per quick/full-run niet opnieuw gemaild
-tot de meldingen veranderen of de controle groen wordt; MAIL_REPEAT=1 stuurt
-iedere afwijkende run. De digest kan veranderen door dynamische meldingen
-(bijvoorbeeld proces-PID of veranderend aantal aanvallen). De lokale logs
-bevatten iedere controle, ook herhaalde bevindingen. Mail bevat alleen host,
-modus, status en het logpad; niet de details. Een succesvolle sendmail-aanroep
-betekent geaccepteerd door de lokale MTA, niet gegarandeerd afgeleverd.
-
-Logrotate: wekelijks, twaalf rotaties, gecomprimeerd. Er blijft één root-only
-audit.log plus rotaties. De systemd-service schrijft ook stdout/stderr naar het
-journal. Gebruik een centrale collector en monitor ontbrekende heartbeat/runs,
-want het script kan zichzelf niet betrouwbaar bewaken.
-
-## 7. Controleverdeling
-
-| Controle | Quick | Full |
+| Distribution | Automatic backend | Coverage |
 |---|---|---|
-| Accounts en groepen (zonder passwordvelden), onverwachte UID 0 | ja | ja |
-| Hash/metadata passwd/shadow, sudo, PAM, SSH keys en config | ja | ja |
-| Cron, systemd lokale units en run/systemd/system, init scripts | ja | ja |
-| Nieuwe/gewijzigde luisterende TCP/UDP endpoints | ja | ja |
-| Optionele TCP-peerallowlist, process context, likely-outbound | ja | ja |
-| Process executable uit tmp, deleted, memfd | ja | ja |
-| Uitvoerbare bestanden in tmp / var/tmp / dev/shm | ja | ja |
-| SSH en Gitea journal | 20 min | 25 uur |
-| Apache/Gitea tekstlogs, Apache standaardlogdetectie en 2xx/5xx heuristiek | laatste 2.000 regels | laatste 2.000 regels |
-| /etc/apache2, /etc/php en QUICK_APP_PATHS | ja | ja |
-| Uploads (scripts, PHP-tag, control files, executable bits, symlinks) | recent, symlinks altijd | alle |
-| Schrijfbaarheid van immutable WEB_CODE_ROOTS | nee | ja |
-| /etc, /usr/local, /boot, vendor-systemd, applicatiecode | nee | ja |
-| SUID/SGID bestanden per SUID_ROOTS | nee | ja |
-| PHP-patternscan | nee | ja |
-| dpkg -V | nee | ja |
-| Achterstallige APT-updates, stale index en reboot-required | nee | ja |
-| Optionele vendor-aware CVE-/security-statuscontrole | nee | ja |
+| Debian | `debsecan` | Known vulnerabilities in installed distribution packages |
+| Ubuntu | `pro security-status` | Missing security updates and security support coverage |
+| Linux Mint and other derivatives | No automatic backend | Use a validated distribution-specific vulnerability tool |
 
-Hashes zijn SHA-256. Manifest registreert bestandstype, modus, numerieke
-eigenaar/groep, escaped pad, hash bij normaal bestand en hash van symlinkdoel.
-Directory-mtime wordt bewust niet opgenomen. Bestanden die tijdens het hashen
-wijzigen leiden waar gedetecteerd tot ERROR. Diff toont toegevoegd/verwijderd/
-gewijzigd; configuratiewijzigingen en normale systeemupdates veroorzaken ook
-meldingen. Account/group inventory bevat geen password hashes. Het script
-bewaart geen inhoud van gescande bestanden in baseline of auditlog. Tijdelijke
-root-only werkbestanden bevatten wel logtails en uploadprefixen tijdens de scan.
+On Debian, install `debsecan` separately if needed.
 
-SSH: standaard alarmering bij root-login, en bij overige succesvolle logins
-buiten de allowlist als die is ingevuld. Andere geslaagde logins worden als
-INFO vastgelegd. De drempel telt **logregels**, niet unieke loginpogingen;
-gebruik bijvoorbeeld fail2ban voor realtime blokkering (niet onderdeel van
-dit read-only pakket). De dagelijkse drempel geldt ook over 25 uur; pas hem
-indien gewenst aan in een eigen configuratie. Journal lookbacks overlappen,
-en een niet-gelogde login is niet detecteerbaar. Controleer of SSH werkelijk
-in de genoemde journal-units logt; bij syslog-only omgevingen is aanvullende
-auth.log-analyse nodig.
+```bash
+sudo apt install debsecan
+```
 
-Apache/Gitea: heuristische patroonherkenning, geen exploitvalidatie. HTTP
-scanrequests kunnen door de server gewoon zijn afgewezen. Geconfigureerde
-logbestanden worden op hun laatste N regels gescand (geen datumfilter/rotaties);
-een hoge request-rate kan oude gebeurtenissen aan het zicht onttrekken.
-Gitea-journalpatronen zijn illustratief en versie-/logniveauafhankelijk.
-Geen volwaardige auditlogcorrelatie.
+The Debian backend uses the release codename in `/etc/os-release`. Ubuntu
+requires the Ubuntu Pro Client (`pro`). Distribution-aware tools account for
+vendor-specific package versions and backported fixes. Ubuntu's backend
+provides package security status, which may omit individual CVE identifiers.
+The optional tools may need current external security metadata.
 
-PHP: heuristische patronen voor mogelijk dynamisch uitvoeren van user input en
-obfuscatie. Extensies .php/.phpN/.phtml/.phar/.inc/.pht en .php.* worden
-bekeken, maximaal WEB_MAX_BYTES per bestand; grote bestanden worden geteld als
-overgeslagen. Legitieme code kan matchen; gemaskeerde of niet-standaard scripts
-kunnen onopgemerkt blijven. Geen antivirus of YARA-engine.
+See the [Debian debsecan manual](https://manpages.debian.org/bookworm/debsecan/debsecan.1.en.html)
+and the [Ubuntu Pro command reference](https://ubuntu.com/pro-client/docs/en/docs/references/commands/).
 
-Netwerk: stabiele bindadressen + protocol (geen PID of queue) worden
-vergeleken; een proces dat een bestaande poort overneemt wordt niet zo
-gedetecteerd. CHECK_OUTBOUND=1 vergelijkt established TCP-peers met een
-exacte IP-allowlist. OUTBOUND_MODE=all (default, behoudt 1.0-gedrag) omvat
-inkomende connecties. OUTBOUND_MODE=likely-outbound laat een connectie buiten
-beschouwing wanneer haar lokale poort ook luisterend voorkomt in de snapshot.
-Dat is een richtingheuristiek, geen werkelijke netwerkflowclassificatie;
-legitieme verbindingen of aanvallen kunnen verkeerd worden geclassificeerd.
-Process context wordt indien beschikbaar door ss getoond. Geen DNS,
-IPv6-normalisatie, UDP-verkeershistorie of CIDR. De optie staat uit om
-ruis op servers te voorkomen. Gebruik voor nader onderzoek bijvoorbeeld:
+Package vulnerability coverage is limited to the supported distribution tools.
+Containers, third-party binaries, vendored libraries and dependencies
+installed through Composer, npm, pip, Go or Cargo require additional tools.
 
-    ss -lntup
-    ss -ntp state established
-    ps -eo user,pid,ppid,comm
+## Email notifications and logs
 
-Procescontrole is momentopname van /proc/PID/exe; kernelthreads, kortlevende
-processen en ontoegankelijke exe-links vallen buiten die controle. Scripts
-gestart via een normale interpreter, in-memory malware en kernelrootkits
-worden niet betrouwbaar herkend.
+Configure a single recipient in the active configuration.
 
-Bestandscontrole volgt geen ACL's, file capabilities, xattrs of open handles;
-SUID/SGID-inventaris is pad en metadata, niet een hash van ieder gevonden
-privileged bestand tenzij dit ook onder een manifestroot valt. Dpkg -V
-controleert beschikbare lokale pakketchecksums, inclusief passende
-configuratieverschillen; niet alle bestanden hebben checksums. Geen
-onafhankelijke verificatie tegen ondertekende pakketarchieven.
+```bash
+MAIL_TO=admin@example.org
+MAIL_REPEAT=0
+```
 
-Pakketupdates: `CHECK_UPDATES=1` (standaard) voert tijdens de full scan een
-read-only `apt-get -s dist-upgrade` uit tegen de reeds aanwezige APT-indexen.
-Het meldt vermoedelijke security/ESM-updates, overige upgrades, voorgestelde
-removals, een stale/lege index en `/var/run/reboot-required`. Het voert bewust
-geen `apt update` uit: repositorytoegang en onderhoudsvensters horen bij regulier
-patchbeheer. Een recente index is dus noodzakelijk voor een bruikbare uitslag.
-De herkomstclassificatie is gebaseerd op APT-simulatietekst en blijft een
-heuristiek; beoordeel de volledige pakketregels. Stel de maximale indexleeftijd
-in met `APT_MAX_INDEX_AGE_HOURS`.
+A working local sendmail-compatible mail transfer agent (such as Postfix) is
+required. An empty `MAIL_TO` disables email. With `MAIL_REPEAT=0`, unchanged
+alerts are suppressed separately for quick and full scans until their
+warning/error/diff content changes or the scan returns to a clear state.
+Set `MAIL_REPEAT=1` to receive every alerting scan.
 
-CVE-status: zet `CHECK_CVE=1` alleen nadat de passende distributietool aanwezig
-en getest is. `CVE_BACKEND=auto` gebruikt op Debian `debsecan` met de codenaam
-uit `/etc/os-release`; installeer dit desgewenst vooraf met `apt install
-debsecan`. Op Ubuntu gebruikt het `pro security-status`. Beide kunnen actuele
-externe securitymetadata nodig hebben. De controle installeert of repareert
-niets. Debsecan rapporteert CVE-regels voor geïnstalleerde distributiepakketten;
-Ubuntu Pro rapporteert security-updates en supportdekking, niet noodzakelijk een
-volledige CVE-lijst. Vendor backports worden zo beter verwerkt dan met een eigen
-upstream-versievergelijking.
+Email contains the hostname, scan mode, exit status and local report path.
+The detailed results stay in the private logs. Mail acceptance by the local
+MTA does not guarantee delivery.
 
-Automatische backendselectie geldt alleen wanneer `/etc/os-release` exact Debian
-of Ubuntu vermeldt. Voor Linux Mint en andere afgeleiden weigert `auto` bewust:
-hun pakketversies en securitystatus mogen niet zonder meer als Debian of Ubuntu
-worden beoordeeld. De APT-update-, indexleeftijd- en rebootcontrole blijft daar
-wel beschikbaar. Gebruik voor CVE-status op een afgeleide distributie een door
-die distributie ondersteunde feed/tool of een apart gevalideerde scanner.
+The installer uses the following locations.
 
-Deze controle dekt geen containers, handmatig geïnstalleerde binaries, vendored
-libraries of dependencies uit bijvoorbeeld Composer, npm, pip, Go of Cargo.
-Gebruik daarvoor passende SBOM-/lockfile-scanners en correleer resultaten met de
-werkelijke runtime en vendoradvisories. Een lege CVE-uitvoer is geen bewijs dat
-de gehele omgeving vrij van bekende kwetsbaarheden is.
+| Location | Purpose |
+|---|---|
+| `/usr/local/sbin/security-check.sh` | Scanner |
+| `/usr/local/sbin/security-check-configure` | Configuration wizard |
+| `/etc/security-check/security.conf` | Active configuration |
+| `/etc/systemd/system/security-check-{quick,full}.{service,timer}` | Scheduled scans |
+| `/etc/logrotate.d/security-check` | Audit log rotation |
+| `/var/lib/security-check/` | Private state, candidates and update backups |
+| `/var/log/security-check/audit.log` | Scan results and approvals |
 
-SCAN_TIMEOUT begrenst per find-opdracht en dpkg -V; niet elk individueel
-hashproces. Systemd begrenst de totale looptijd (45 min / 6 uur).
-Systeemwijzigingen tijdens een scan kunnen een inconsistente momentopname
-opleveren. Grote trees verhogen CPU-tijd, I/O en logvolume.
+The following command displays the latest results.
 
-## 8. Exitcodes
+```bash
+sudo tail -n 100 /var/log/security-check/audit.log
+```
 
-- 0: succesvol, geen gemelde waarschuwingen bij een check.
-- 1: waarschuwingen; check voltooid. Systemd beschouwt dit bewust als succes
-  van de uitvoering, niet als schone server.
-- 2: fout/incomplete controle (inclusief ontbrekende baseline of mailfout).
-- 75: overgeslagen wegens lock; systemd beschouwt dit niet als crash.
+The audit log is created on the first scan or approval. Logrotate rotates it
+weekly, retaining 12 compressed rotations (with delayed compression). Systemd
+also captures service output in the journal. Keep the root-owned state and log
+directories at mode `0700`. Reports contain sensitive metadata such as
+accounts, paths, IP addresses and file hashes. Consider forwarding results to
+an independent monitoring host and monitoring scan availability there.
 
---review toont afwijkingen maar retourneert 0 als de review technisch slaagt.
---status toont de actieve baseline-ID en beschikbare kandidaten.
-Een exitcode 0 is geen veiligheidscertificaat.
+## Updating security-check
 
-## 9. Testen en updates
+Obtain and inspect the new source release or commit. Before upgrading,
+preserve independent copies of the existing configuration, approved baseline
+and program files, and ensure manual scans have finished.
 
-Voer de geïsoleerde test op een vertrouwde testmachine uit:
+Run the updater from the new source directory.
 
-    for f in security-check.sh configure.sh update.sh install.sh test.sh; do bash -n "$f"; done
-    ./test.sh
+```bash
+sudo ./update.sh --dry-run
+sudo ./update.sh
+```
 
-Voor niet-root gebruikt het testscript unshare -Ur, als user namespaces zijn
-toegestaan. Anders alleen in een disposable test-VM/container als root.
-Het maakt tijdelijke fixtures, mockt socketinventaris en bepaalde hostchecks,
-en verstuurt geen echte e-mail. Zie TEST-RESULTS.md voor uitgevoerde tests
-en beperkingen.
+The updater validates the source, systemd units, release version and
+compatibility of the existing configuration. It creates a private rollback
+backup, stops the scheduled timers, checks for active scan services, and
+replaces the scanner, configurator, unit files and logrotate configuration.
+It preserves the active configuration, baselines, candidates and logs.
+On a failed update it attempts to restore the previous program files and
+timer state.
 
-Voer een update uit vanuit een uitgepakte en vooraf gecontroleerde release:
+Backups are retained under `/var/lib/security-check/update-backups/`.
 
-    sudo ./update.sh --dry-run
-    sudo ./update.sh
+| Option | Behavior |
+|---|---|
+| `--dry-run` | Validate and display the update plan |
+| `--force` | Reinstall identical files or allow a downgrade |
+| `--leave-stopped` | Keep previously active timers stopped after the update |
 
-Het updatescript controleert Bash-syntax, systemd-units, versienummer en de
-compatibiliteit van de bestaande configuratie. Het stopt alleen de timers,
-weigert door te gaan zolang een scanservice actief is en vervangt scanner,
-configurator, units en logrotate-configuratie atomair. De actieve configuratie,
-state, kandidaten, baseline en logs worden niet vervangen. Vooraf wordt onder
-`/var/lib/security-check/update-backups/` een private rollback-back-up gemaakt;
-bij een fout worden de vorige bestanden automatisch teruggezet.
+At the same version, changed files are installed and identical files are
+reported as up to date. Downgrades require `--force`. Check the audit log
+and timer status after updating.
 
-Bij een gelijk versienummer vergelijkt de updater de bronbestanden met de
-geïnstalleerde bestanden. Verschillen worden geïnstalleerd en een identieke
-installatie wordt als actueel gemeld. Een downgrade wordt standaard geweigerd.
-Met `--force` kun je identieke bestanden opnieuw installeren of een downgrade
-uitvoeren na expliciete review. Met `--leave-stopped` blijven eerder actieve timers na
-een geslaagde update uit. Controleer na iedere update `--quick` en `--full` tegen
-de bestaande baseline. Baselineformaten kunnen in een toekomstige versie
-wijzigen; maak en keur nooit automatisch een vervangende baseline goed.
+Review new options in the supplied `security.conf` and merge the desired
+settings into your active configuration. Run both scan modes and review any
+scope or integrity differences before approving a replacement baseline.
 
-## 10. Voorbeeldprofiel en webcontroles uit 1.1
+## Security model and limitations
 
-Gebruik hetzelfde script op iedere host, maar stel lokale paden en accounts in.
-Hieronder staan uitsluitend fictieve voorbeeldpaden:
+security-check is an observation and reporting tool. It reads host and
+application information and writes its own private state, temporary files,
+baselines, reports and optional notification state. System configuration,
+application data, packages, processes and network access remain under the
+administrator's control.
 
-    vi /etc/security-check/security.conf
+A trusted baseline is essential. Capturing the current state of a compromised
+host can preserve malicious changes as expected state. An attacker with root
+access can modify the scanner, its configuration, package metadata, baselines,
+logs and notifications. Keep approved hashes and relevant logs independently
+of the monitored host.
 
-    WEB_ROOTS=(/data/www/example)
-    APP_PATHS+=(/opt/example-app)
-    QUICK_APP_PATHS+=(/data/www/example/config)
-    WEB_CODE_ROOTS=(/data/www/example/src /data/www/example/vendor)
-    WEB_SERVICE_USERS=(www-data)
-    UPLOAD_ROOTS=(/data/www/example/uploads)
-    EXCLUDE_PATHS+=('/data/www/example/uploads' '/data/www/example/cache')
-    APACHE_LOG_DIRS=(/data/log/apache2)
-    CHECK_OUTBOUND=1
-    OUTBOUND_MODE=likely-outbound
-    ALLOWED_REMOTE_IPS=(192.0.2.10 2001:db8::10)
+If a compromise is suspected, follow your incident response procedure first.
+Preserve relevant evidence and use trusted external or offline inspection and
+recovery methods where appropriate. Running scripts and installing software
+on a potentially compromised system can change evidence.
 
-Vervang alle voorbeelden door werkelijke paden, serviceaccounts en IP-adressen.
-Gebruik voor applicaties zoals EspoCRM de werkelijk geïnstalleerde code-,
-config-, data-, upload- en cachedirectories; sommige applicaties moeten in
-delen van de installatiedirectory kunnen schrijven. Zet uitsluitend de
-directories die runtime niet schrijfbaar horen te zijn in WEB_CODE_ROOTS.
+The following limitations also affect coverage.
 
-**Apache:** APACHE_AUTO_LOGS=1 (default) zoekt gewone actieve logbestanden onder
-/var/log/apache2. Voeg APACHE_LOG_DIRS toe voor andere directories en
-APACHE_LOGS voor specifieke afwijkende bestandsnamen. Dubbelen met hetzelfde
-pad worden binnen een run uitgesloten. File discovery is op naam gebaseerd
-(.log, _log, access, error) en gebruikelijke genummerde/gecomprimeerde
-rotaties worden genegeerd. Geen garantie dat alle custom lognamen,
-datumrotaties, piped logs, journald-only vhosts of symlinklogs worden gevonden.
-Het script leest daarnaast standaard de .conf-bestanden in
-/etc/apache2/sites-enabled (plus APACHE_VHOST_DIRS), inclusief vertrouwde
-root-owned doelen van symlinks. Het meldt expliciete absolute logpaden
-die niet daadwerkelijk gescand zijn; de gebruikelijke ${APACHE_LOG_DIR}
-wordt vertaald via APACHE_DEFAULT_LOG_DIR. Piped/relatieve/overige variabelen
-vereisen handmatige controle; geen volledige Apache-parser, includes,
-conditionele secties, overrides en multiline directives worden niet geëvalueerd.
-Het script opent geen willekeurige logpaden alleen omdat een config ze noemt.
-Controleer met apache2ctl -S en de CustomLog/ErrorLog-directieven op een
-vertrouwde host of alle vhosts gedekt zijn. Actieve symlinks als logpad
-worden niet gevolgd; configureer het werkelijke doelpad. Bij common/combined
-logformaat: een probe met 2xx response krijgt een aparte melding en een
-hoog aantal 5xx responses wordt gemeld (APACHE_5XX_THRESHOLD, default 50
-over de laatste LOG_TAIL_LINES per log). 2xx betekent niet dat een exploit
-geslaagd is, 5xx kan een gewone applicatiefout zijn. Niet-standaard
-logformaten worden wel op patronen gescand, maar statusanalyse kan ontbreken.
-De oorspronkelijke logregels worden niet in auditlog of e-mail gezet.
-Apache schrijft per-vhost logs alleen als dat in de configuratie is ingesteld:
-https://httpd.apache.org/docs/current/en/logs.html#virtualhost
+- File integrity checks omit ACLs, extended attributes, file capabilities and
+  open handles. Symlinks are inventoried by their target hashes during scans.
+  Filesystem changes during traversal can create inconsistent observations.
+- Process and socket checks are point-in-time observations. Short-lived
+  processes, interpreter-based payloads, in-memory malware and kernel rootkits
+  may evade detection.
+- SSH and application log checks depend on logging configuration and
+  lookback limits. Rotated logs and older events may fall outside the scan.
+- PHP and upload checks use heuristic patterns and bounded content scans.
+  Obfuscation, unsupported languages and content beyond the scan limits may
+  be missed. Legitimate files can trigger warnings.
+- Code permission checks use ordinary Unix mode bits and configured accounts.
+  ACLs, SELinux, AppArmor, container privileges and permissions of ancestors
+  outside the selected root are outside this calculation.
+- Package integrity checks use local dpkg metadata. Independent verification
+  requires trusted distribution packages or other external evidence.
+- `SCAN_TIMEOUT` limits individual traversal and selected package commands,
+  rather than every hash operation. Large file trees increase runtime, CPU,
+  I/O and report volume.
 
-**Uploads:** de uploadscanner gebruikt eigen UPLOAD_EXCLUDE_PATHS, niet de
-normale EXCLUDE_PATHS. Voeg uploads eventueel aan EXCLUDE_PATHS toe om
-legitieme mutaties niet elke dag als baselineverschil te zien. Toch controleert
-UPLOAD_ROOTS dan op scriptachtige namen, uitvoerrechten, .htaccess/.user.ini/
-php.ini/web.config, symlinks en PHP-openingstags in het eerste aantal
-UPLOAD_SAMPLE_BYTES (64 KiB standaard) van *elk* normaal bestand,
-ongeacht extensie. Het script voert niets uit. In quick mode wordt inhoud
-bekeken van bestanden met mtime of ctime in de afgelopen UPLOAD_LOOKBACK_MIN
-(30 min); symlinks worden altijd gemeld. De dagelijkse scan kijkt naar alle
-bestanden, onafhankelijk van tijdstempels. Een PHP-tag kan legitieme
-geüploade broncode zijn; een tag voorbij de samplegrens, andere interpreters
-of obfuscatie kunnen ongedetecteerd blijven. Geen volledige malwareanalyse.
-Quick uitschakelen bij grote uploadtrees: UPLOAD_QUICK=0. Een quick scan
-doorloopt nog steeds alle entries om recente bestanden te vinden.
-Vervang symlinkroots door werkelijke directorypaden. Onderliggende andere
-filesystems afzonderlijk configureren. TOCTOU-races op actief gewijzigde
-directories zijn niet volledig uitgesloten; op een verdachte host blijft
-offline inspectie aangewezen.
+A scan with zero warnings establishes only that the enabled checks found no
+reportable issues during that run. Use the tool alongside patch management,
+secure configuration, backups, centralized logging and appropriate incident
+response practices.
 
-**Immutable code:** WEB_CODE_ROOTS wordt dagelijks meegenomen in zowel
-integriteitsmanifest als Unix-modebit-controle. Als een geselecteerd bestand
-of directory schrijfbaar is door een geconfigureerde webaccount (owner-
-of groepsrechten) of iedereen, verschijnt een waarschuwing. WEB_SERVICE_USERS
-moet de werkelijke Apache/PHP-FPM pool accounts bevatten. ACL's, SELinux,
-AppArmor, containers, privileges en de schrijfbaarheid van bovenliggende
-directories buiten de root worden niet geëvalueerd. Dit is een aanwijzing
-voor een zwakke scheiding tussen runtime en code, geen bewijs van een aanval.
+For more information on incident handling, see the
+[CISA Cybersecurity Incident and Vulnerability Response Playbooks](https://www.cisa.gov/sites/default/files/2023-01/federal_government_cybersecurity_incident_and_vulnerability_response_playbooks_508c_5.pdf).
 
-**Netwerk:** CHECK_OUTBOUND=1 met likely-outbound is handig voor webservers
-om de vele inkomende HTTP-connecties niet standaard te melden. Stel een
-expliciete allowlist per host samen. Lege lijst betekent alle niet-loopback
-peers in deze modus melden; er worden geen verbindingen geblokkeerd.
-Dit blijft een socketmomentopname, geen firewall of flow-log. Zie voor
-ss-opties https://manpages.debian.org/bookworm/iproute2/ss.8.en.html.
+## Testing and support
 
-**Upgrade van 1.0:** de baseline-bundelformaat en de commandosyntax zijn
-ongewijzigd. De snelle scope is wel uitgebreider en de script-hash verandert.
-Maak vóór de upgrade een externe kopie van de oude goedgekeurde baseline,
-configuratie en script. Stop timers, wacht op lopende services, installeer
-uitsluitend het nieuwe script; de bestaande install.sh is voor nieuwe hosts:
+The source includes an isolated functional test harness. Run it on a trusted
+test system with user namespaces enabled or in a disposable test VM/container
+with root privileges.
 
-    systemctl disable --now security-check-quick.timer security-check-full.timer
-    systemctl status security-check-quick.service security-check-full.service
-    install -o root -g root -m 0755 security-check.sh /usr/local/sbin/security-check.sh
-    vi /etc/security-check/security.conf
+```bash
+for f in security-check.sh configure.sh update.sh install.sh test.sh security.conf; do
+    bash -n "$f" || exit
+done
+./test.sh
+```
 
-Voeg de gewenste opties uit de meegeleverde security.conf toe, overschrijf
-niet de bestaande hostspecifieke configuratie. De systemd units zijn niet
-gewijzigd. Voer eerst --quick en --full uit tegen de bestaande baseline,
-verifieer de verschillen, maak dan een kandidaat, review die en keur pas
-expliciet goed nadat je de wijzigingen vertrouwt. Daarna timers heractiveren.
+The tests use temporary fixtures and mock selected host-dependent checks.
+See [TEST-RESULTS.md](TEST-RESULTS.md) for tested behavior and limitations.
 
-Alle nieuwe functies signaleren uitsluitend. Er is geen wijziging aan
-Apache/PHP-configuratie, geen verwijdering van uploads en geen blokkering
-van netwerkverkeer. Bij mogelijk gecompromitteerde servers blijft de
-incidentprocedure in paragraaf 1 leidend.
+For usage questions and reproducible non-security bugs, use the project's
+[issue tracker](https://github.com/hdijkema/security-check/issues). Follow the
+[security policy](SECURITY.md) for private vulnerability reporting.
 
-## 11. Publiceren op GitHub
+Please use sanitized examples when sharing results. Production baselines,
+logs and configuration can contain sensitive system information.
 
-Ja, de broncode is geschikt om op GitHub te delen als transparant en
-controleerbaar beheerhulpmiddel, maar nog niet als breed ondersteund
-securityproduct. De expliciete trust boundaries, handmatige baselinegoedkeuring,
-tests en uitgebreide beperkingen zijn daarvoor goede uitgangspunten. Publicatie
-maakt het script niet automatisch veilig of geaudit.
+## License
 
-Doe vóór een publieke release minimaal het volgende:
-
-- Controleer vóór publicatie op interne host-, project- en organisatienamen.
-  Controleer daarbij ook de volledige Git-historie; alleen de huidige bestanden
-  opschonen is onvoldoende.
-- Kies en voeg een `LICENSE` toe. Voor dit project is **Apache License 2.0** een
-  passende eerste keuze: permissief, met expliciete patentlicentie en behoud van
-  copyright-/licentieteksten. MIT is korter en eenvoudiger als die patentclausules
-  niet gewenst zijn. GPLv3 past beter als afgeleide distributies ook hun broncode
-  onder dezelfde voorwaarden beschikbaar moeten stellen. De rechthebbende moet
-  deze keuze zelf bevestigen; daarom is nog geen licentietekst toegevoegd.
-- `SECURITY.md` is toegevoegd. Schakel vóór publicatie GitHub Private
-  Vulnerability Reporting in of vervang de tijdelijke instructie door een ander
-  werkelijk beheerd privé meldkanaal.
-- Leg in de repositorybeschrijving kort vast: Linux/Debian-family, root vereist,
-  detectie zonder automatische remediation en geen vervanging voor incident
-  response, EDR of een onafhankelijke security-audit.
-- Laat `bash -n`, `test.sh` en bij voorkeur ShellCheck automatisch uitvoeren bij
-  pull requests. Test daarnaast op de distributies die je publiek als ondersteund
-  noemt; Ubuntu en Mint zijn nu niet afzonderlijk getest.
-- Publiceer nooit echte `security.conf`-bestanden, auditlogs, baselines, diffs of
-  testfixtures uit productie. Die kunnen paden, gebruikersnamen, IP-adressen,
-  software-inventaris en hashes prijsgeven.
-- Maak een eerste release met een vaste versie/tag en checksum. Geef duidelijk
-  aan dat `main` of een download-URL geen stabiele supply-chainbron is voor een
-  root-script; gebruikers moeten een specifieke release inspecteren en pinnen.
-- Vraag vóór claims als “veilig”, “gehard” of “production ready” om onafhankelijke
-  review. `TEST-RESULTS.md` is transparant, maar is geen security-audit.
-
-Voor een besloten repository gelden dezelfde regels voor geheimen en
-productiedata: privé op GitHub betekent toegangsbeperkt, niet risicoloos. Deze
-map is op dit moment nog geen lokale Git-repository; publiceren vereist dus nog
-bewust initialiseren, reviewen en committen. Voeg geen gegenereerde logs of
-baselinebestanden aan de repository toe.
+This project is distributed under the [Apache License 2.0](LICENSE).
