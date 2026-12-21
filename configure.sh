@@ -1,15 +1,175 @@
-#!/bin/bash
-# Generate a new security-check configuration without modifying an existing one.
-set -euo pipefail
-umask 077
-export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
+#!/usr/bin/perl
+use strict;
+use warnings;
+use Cwd 'abs_path';
+use File::Basename 'dirname';
+use File::Temp;
 
-OUTPUT=
-USE_DEFAULTS=0
-DISCOVER=auto
+umask 0077;
+$ENV{PATH} = '/usr/sbin:/usr/bin:/sbin:/bin';
+$ENV{LC_ALL} = 'C';
 
-usage() {
-    cat <<'HELP'
+our %settings = (
+    GITEA_UNITS => ['gitea.service'], WEB_SERVICE_USERS => ['www-data'],
+    CHECK_OUTBOUND => 0, OUTBOUND_MODE => 'likely-outbound', MAIL_TO => '',
+    CHECK_DPKG => 1, CHECK_UPDATES => 1, CHECK_CVE => 0, CHECK_TEMP => 1,
+    APACHE_AUTO_LOGS => 1, UPLOAD_QUICK => 1,
+);
+my ($output, $defaults, $discover);
+
+sub fail { print STDERR "ERROR @_\n"; exit 2 }
+
+# Keep ordinary values readable. Encode control bytes and edge whitespace
+# without allowing a discovered filename to introduce another INI setting.
+sub ini_value {
+    my ($s) = @_;
+    return $s unless $s =~ /\A[\s"]|\s\z|[\x00-\x1f\x7f-\xff]/;
+    $s =~ s/(["\\])/\\$1/g;
+    $s =~ s/([\x00-\x1f\x7f-\xff])/sprintf('\\x%02X', ord $1)/ge;
+    return qq{"$s"};
+}
+
+sub add {
+    my ($key, $value) = @_;
+    my $list = $settings{$key} //= [];
+    push @$list, $value unless grep { $_ eq $value } @$list;
+}
+
+sub entries {
+    my ($dir) = @_;
+    opendir my $dh, $dir or return ();
+    return map { "$dir/$_" } sort grep { !/^\./ } readdir $dh;
+}
+
+sub web_root {
+    my ($path, $common) = @_;
+    return unless $path =~ m{^/} && -d $path && !($common && -l $path);
+    $path = abs_path($path);
+    return if !defined $path || $path eq '/' || $path =~ /\$/;
+    if ($common) {
+        for (@{$settings{WEB_ROOTS} // []}) {
+            return if index("$_/", "$path/") == 0 || index("$path/", "$_/") == 0;
+        }
+    }
+    add($common ? 'COMMON_WEB_ROOTS' : 'CONFIG_WEB_ROOTS', $path);
+    add('WEB_ROOTS', $path);
+    for (qw(uploads upload files media)) {
+        my $dir = "$path/$_";
+        add('UPLOAD_ROOTS', $dir) if -d $dir && !-l $dir;
+    }
+}
+
+sub discover_web_config {
+    my ($root) = @_;
+    for my $server (qw(apache2 apache nginx)) {
+        my $base = "$root/etc/$server";
+        my $nginx = $server eq 'nginx';
+        my @configs = $nginx ? "$base/nginx.conf" : map { "$base/$_.conf" } qw(apache2 apache httpd);
+        push @configs, entries("$base/sites-enabled"), entries("$base/sites_enabled");
+        push @configs, grep { /\.conf\z/ } entries($base . ($nginx ? '/conf.d' : '/conf-enabled'));
+        for my $cfg (@configs) {
+            next unless -f $cfg;
+            open my $fh, '<', $cfg or next;
+            while (<$fh>) {
+                if (/^\s*(?:(?i:DocumentRoot)|root)\s+(?:"([^"]+)"|'([^']+)'|([^"';\s]+))/) {
+                    web_root($1 // $2 // $3, 0);
+                }
+                next if $nginx || !/^\s*(?:CustomLog|ErrorLog|TransferLog)\s+(?:"([^"]+)"|([^"\s]+))/;
+                my $path = $1 // $2;
+                $path =~ s!^\$\{APACHE_LOG_DIR\}/!/var/log/apache2/!;
+                next unless $path =~ m{^/} && $path !~ /\$/;
+                my $dir = dirname($path);
+                add('APACHE_LOG_DIRS', $dir) if $dir ne '/' && -d $dir && !-l $dir;
+                add('APACHE_LOGS', $path) if -f $path && !-l $path;
+            }
+        }
+    }
+    web_root("$root/$_", 1) for qw(var/www/html usr/share/nginx/html);
+    for (qw(var/www srv/www opt/www data/www)) {
+        my $base = "$root/$_";
+        next unless -d $base && !-l $base;
+        web_root($base, 1) if grep { -f "$base/index.$_" } qw(html htm php);
+        web_root($_, 1) for entries($base);
+    }
+    for ("$root/etc/nginx", "$root/etc/apache") {
+        add('QUICK_APP_PATHS', $_) if -d && !-l;
+    }
+    my $logs = "$root/var/log/apache2";
+    add('APACHE_LOG_DIRS', $logs) if -d $logs && !-l $logs;
+}
+
+sub discover_services {
+    for (qw(/etc/gitea /var/lib/gitea/custom/conf)) {
+        add('APP_PATHS', $_) if -d && !-l;
+    }
+    for (qw(/var/log/gitea/gitea.log /var/lib/gitea/log/gitea.log)) {
+        add('GITEA_LOGS', $_) if -f && !-l;
+    }
+    $settings{GITEA_UNITS} = [];
+    for (qw(/etc /usr/lib /lib)) {
+        add('GITEA_UNITS', 'gitea.service') if -f "$_/systemd/system/gitea.service";
+    }
+    $settings{WEB_SERVICE_USERS} = [];
+    add('WEB_SERVICE_USERS', 'www-data') if defined getpwnam('www-data');
+    for my $cfg (glob '/etc/php/*/fpm/pool.d/*.conf') {
+        next unless -f $cfg;
+        open my $fh, '<', $cfg or next;
+        while (<$fh>) {
+            add('WEB_SERVICE_USERS', $1) if /^\s*user\s*=\s*([\w.-]+)/a && defined getpwnam($1);
+        }
+    }
+}
+
+sub suggestions {
+    my ($key) = @_;
+    return join ', ', map { ini_value($_) } @{$settings{$key} // []};
+}
+
+sub prompt {
+    print STDERR @_;
+    my $line = <STDIN>;
+    fail('Input ended before configuration was complete') unless defined $line;
+    chomp $line;
+    fail('Invalid NUL in input') if $line =~ /\0/;
+    return $line;
+}
+
+sub yes {
+    my ($label, $default) = @_;
+    while (1) {
+        my $answer = prompt($label, $default ? ' [Y/n]: ' : ' [y/N]: ');
+        return $default unless length $answer;
+        return 1 if $answer =~ /^y(es)?$/i;
+        return 0 if $answer =~ /^n(o)?$/i;
+        print STDERR "Please answer yes or no.\n";
+    }
+}
+
+sub ask_list {
+    my ($key, $label, $kind) = @_;
+    print STDERR "\n$label\n";
+    my $current = suggestions($key);
+    if (length $current) {
+        print STDERR "Current suggestions: $current\n";
+        $settings{$key} = [] unless yes('Keep these suggestions?', 1);
+    }
+    print STDERR "Enter one additional value per line, or press Enter to continue.\n";
+    while (1) {
+        my $answer = prompt('> ');
+        last unless length $answer;
+        if ($kind eq 'path' && $answer !~ m{^/.}) {
+            print STDERR "Enter an absolute path other than /.\n";
+        } elsif ($kind eq 'token' && $answer =~ /\s/) {
+            print STDERR "This value must not contain whitespace.\n";
+        } else {
+            add($key, $answer);
+        }
+    }
+}
+
+
+sub usage {
+    print <<'HELP';
 Usage: configure.sh --output FILE [--discover | --no-discover] [--defaults]
 
 Create a new security-check configuration with private mode 0600.
@@ -25,427 +185,200 @@ Options:
 
 Safety:
   Existing files are never overwritten. The active configuration is not changed.
-  Review the generated Bash file before installing it as root-owned mode 0600.
+  Review the generated INI file before installing it as root-owned mode 0600.
 
 Example:
-  ./configure.sh --discover --output /tmp/security.conf.new
+  ./configure.sh --discover --output /tmp/security-new.ini
 HELP
 }
 
-die() { printf 'ERROR %s\n' "$*" >&2; exit 2; }
-
-parse_args() {
-    while (( $# )); do
-        case $1 in
-            --output)
-                (( $# >= 2 )) || die "--output requires a path"
-                OUTPUT=$2
-                shift 2;;
-            --defaults)
-                USE_DEFAULTS=1
-                shift;;
-            --discover)
-                DISCOVER=1
-                shift;;
-            --no-discover)
-                DISCOVER=0
-                shift;;
-            --help|-h)
-                usage
-                exit 0;;
-            *)
-                die "Unknown argument: $1";;
-        esac
-    done
-    if [[ $DISCOVER == auto ]]; then
-        DISCOVER=$(( ! USE_DEFAULTS ))
-    fi
-    [[ -n $OUTPUT ]] || die "Provide --output FILE"
-    [[ $OUTPUT != */ ]] || die "Output must be a file path"
-    [[ ! -e $OUTPUT && ! -L $OUTPUT ]] || die "Refusing to overwrite: $OUTPUT"
-    output_dir=.
-    if [[ $OUTPUT == */* ]]; then
-        output_dir=${OUTPUT%/*}
-        [[ -n $output_dir ]] || output_dir=/
-    fi
-    [[ -d $output_dir ]] || die "Output directory does not exist: $output_dir"
+sub discovery {
+    print STDERR "Running read-only local discovery...\n";
+    discover_web_config('');
+    discover_services();
+    print STDERR "\nDiscovery summary (suggestions only):\n";
+    print STDERR "  Extra application files: ", suggestions('APP_PATHS') || '(none found)', "\n";
+    print STDERR "  Extra quick-check paths: ", suggestions('QUICK_APP_PATHS') || '(none found)', "\n";
+    print STDERR "  Document roots from web server configuration: ", suggestions('CONFIG_WEB_ROOTS') || '(none found)', "\n";
+    print STDERR "  Additional website directories from common locations: ", suggestions('COMMON_WEB_ROOTS') || '(none found)', "\n";
+    print STDERR "  Upload directories: ", suggestions('UPLOAD_ROOTS') || '(none found)', "\n";
+    print STDERR "  Apache log directories: ", suggestions('APACHE_LOG_DIRS') || '(none found)', "\n";
+    print STDERR "  Apache log files: ", suggestions('APACHE_LOGS') || '(none found)', "\n";
+    print STDERR "  Gitea log files: ", suggestions('GITEA_LOGS') || '(none found)', "\n";
+    print STDERR "  Gitea services: ", suggestions('GITEA_UNITS') || '(none found)', "\n";
+    print STDERR "  Web service accounts: ", suggestions('WEB_SERVICE_USERS') || '(none found)', "\n";
+    print STDERR "Allow-lists, exclusions and immutable-code roots are not inferred.\n";
 }
 
-APP_PATHS=()
-QUICK_APP_PATHS=()
-WEB_ROOTS=()
-CONFIG_WEB_ROOTS=()
-COMMON_WEB_ROOTS=()
-WEB_CODE_ROOTS=()
-UPLOAD_ROOTS=()
-EXCLUDE_PATHS=()
-UPLOAD_EXCLUDE_PATHS=()
-APACHE_LOG_DIRS=()
-APACHE_VHOST_DIRS=()
-APACHE_LOGS=()
-GITEA_LOGS=()
-GITEA_UNITS=(gitea.service)
-WEB_SERVICE_USERS=(www-data)
-ALLOWED_SSH_IPS=()
-ALLOWED_REMOTE_IPS=()
-MAIL_TO=
-CHECK_OUTBOUND=0
-OUTBOUND_MODE=likely-outbound
-CHECK_DPKG=1
-CHECK_UPDATES=1
-CHECK_CVE=0
-CHECK_TEMP=1
-APACHE_AUTO_LOGS=1
-UPLOAD_QUICK=1
-
-add_unique() {
-    local name=$1 value=$2 item
-    local -n values=$name
-    for item in "${values[@]}"; do [[ $item == "$value" ]] && return 0; done
-    values+=("$value")
+sub wizard {
+    print "security-check configuration wizard\n";
+    print "This wizard creates a new file and never changes an existing configuration.\n";
+    print "Standard checks already cover system configuration (/etc), SSH, accounts,\n";
+    print "systemd, /usr/local, /boot, listening ports and package updates.\n";
+    print "Extra application paths are optional. Review discovered web roots and upload directories.\n";
+    print "Recommended settings enable the standard checks and discovered paths.\n";
+    print "CVE checks, network allowlists and additional exclusions remain optional.\n";
+    print "Press Enter at the following question to accept the suggested settings.\n";
+    if (yes('Customize paths and advanced checks first?', 0)) {
+        print STDERR "\n=== Integrity scan scope ===\nFull scans hash application paths. Quick paths are checked every quick run.\n";
+        print STDERR "A baseline is a saved list of file hashes used to detect later changes.\n";
+        ask_list('APP_PATHS', 'Extra application code/configuration outside the standard paths (e.g. /opt/my-app or /srv/my-app/config). Skip if unsure.', 'path');
+        ask_list('QUICK_APP_PATHS', 'Extra critical files to check every 15 minutes (e.g. /opt/my-app/config.ini). Skip if unsure.', 'path');
+        print STDERR "\n=== Web application scope ===\nWeb roots receive PHP pattern checks. Immutable code is also checked for unsafe write permissions.\n";
+        ask_list('WEB_ROOTS', 'Directories containing website files (e.g. /var/www/html).', 'path');
+        ask_list('WEB_CODE_ROOTS', 'Code directories intended to be read-only for the web service account (e.g. /var/www/html/src). Skip if unsure.', 'path');
+        ask_list('UPLOAD_ROOTS', 'Directories for user-uploaded files (e.g. /var/www/html/uploads). These receive separate suspicious-file checks.', 'path');
+        ask_list('EXCLUDE_PATHS', 'Paths or GNU find -path patterns to exclude from baselines and web scans. Exclusions reduce coverage.', 'path');
+        ask_list('UPLOAD_EXCLUDE_PATHS', 'Paths to exclude only from the dedicated upload scan.', 'path');
+        print STDERR "\n=== Apache logging ===\nLog scans inspect bounded tails. Vhost directories are checked for log files not covered by the scan.\n";
+        $settings{APACHE_AUTO_LOGS} = yes('Automatically discover Apache logs under /var/log/apache2?', 1);
+        ask_list('APACHE_LOG_DIRS', 'Additional directories containing Apache logs.', 'path');
+        ask_list('APACHE_VHOST_DIRS', 'Additional directories containing Apache virtual-host configuration files.', 'path');
+        ask_list('APACHE_LOGS', 'Specific Apache log files not covered by directory discovery.', 'path');
+        print STDERR "\n=== Gitea logging ===\nConfigure only the logs and systemd units that exist on this system.\n";
+        ask_list('GITEA_LOGS', 'Specific Gitea log files.', 'path');
+        $settings{GITEA_UNITS} = [] unless $discover;
+        ask_list('GITEA_UNITS', 'Gitea systemd unit names, for example gitea.service.', 'token');
+        print STDERR "\n=== Accounts and SSH ===\nService accounts are used for permission checks. A non-empty SSH allowlist flags successful logins from other addresses.\n";
+        $settings{WEB_SERVICE_USERS} = [] unless $discover;
+        ask_list('WEB_SERVICE_USERS', 'Web or PHP service account names, for example www-data.', 'token');
+        ask_list('ALLOWED_SSH_IPS', 'Allowed source IP addresses for successful SSH logins. Exact addresses only.', 'token');
+        print STDERR "\n=== Network peers ===\nThis is a point-in-time socket heuristic, not a firewall or complete network-flow monitor.\n";
+        $settings{CHECK_OUTBOUND} = yes('Compare established TCP peers with an allowlist?', 0);
+        if ($settings{CHECK_OUTBOUND}) {
+            print STDERR "likely-outbound ignores connections whose local port is also listening; all includes incoming connections.\n";
+            $settings{OUTBOUND_MODE} = prompt('Network mode: likely-outbound or all [likely-outbound]: ');
+            $settings{OUTBOUND_MODE} = 'likely-outbound' unless length $settings{OUTBOUND_MODE};
+            fail('Invalid network mode') unless $settings{OUTBOUND_MODE} =~ /^(all|likely-outbound)$/;
+            ask_list('ALLOWED_REMOTE_IPS', 'Allowed remote IP addresses. Use exact numeric addresses; CIDR and DNS names are not supported.', 'token');
+        }
+        print STDERR "\n=== Additional checks and notifications ===\nThese checks only report findings; they do not modify files, packages or processes.\n";
+        $settings{CHECK_DPKG} = yes('Run local dpkg verification during full scans?', 1);
+        print STDERR "The APT update check simulates dist-upgrade with existing indexes; it does not refresh or install anything.\n";
+        $settings{CHECK_UPDATES} = yes('Report pending package upgrades, stale indexes and required reboots?', 1);
+        print STDERR "The optional CVE check uses vendor-aware tools and may fetch current security metadata.\n";
+        print STDERR "Exact Debian requires debsecan; exact Ubuntu requires the Ubuntu Pro Client (pro). Derivatives are not auto-classified.\n";
+        $settings{CHECK_CVE} = yes('Check installed distribution packages for open vulnerabilities during full scans?', 0);
+        $settings{CHECK_TEMP} = yes('Report executable files in temporary directories?', 1);
+        $settings{UPLOAD_QUICK} = yes('Traverse configured upload directories during quick scans?', 1);
+    }
+    print STDERR "Email is optional and requires a working local sendmail-compatible mail transfer agent.\n";
+    $settings{MAIL_TO} = prompt('Single notification email address [empty]: ');
+    fail('Invalid email address') unless $settings{MAIL_TO} =~ /^(?:[\w.%+-]+@[a-zA-Z0-9.-]+)?$/a;
 }
 
-add_web_root() {
-    local path=$1 candidate
-    [[ $path == /* && $path != / && $path != *'$'* && -d $path ]] || return 0
-    path=$(realpath -e -- "$path") || return 0
-    [[ $path != / ]] || return 0
-    add_unique WEB_ROOTS "$path"
-    for candidate in uploads upload files media; do
-        [[ -d $path/$candidate && ! -L $path/$candidate ]] && add_unique UPLOAD_ROOTS "$path/$candidate"
-    done
-    return 0
+sub main {
+    while (@ARGV) {
+        my $arg = shift @ARGV;
+        if ($arg eq '--output') { $output = shift @ARGV // fail('--output requires a path') }
+        elsif ($arg eq '--defaults') { $defaults = 1 }
+        elsif ($arg eq '--discover') { $discover = 1 }
+        elsif ($arg eq '--no-discover') { $discover = 0 }
+        elsif ($arg eq '--help' || $arg eq '-h') { usage(); return }
+        else { fail("Unknown argument: $arg") }
+    }
+    $discover //= !$defaults;
+    fail('Provide --output FILE') unless length $output;
+    fail('Output must be a file path') if $output =~ m{/\z};
+    fail("Refusing to overwrite: $output") if -e $output || -l $output;
+    my $dir = dirname($output);
+    fail("Output directory does not exist: $dir") unless -d $dir;
+    discovery() if $discover;
+    wizard() unless $defaults;
+
+    my $tmp = File::Temp->new(DIR => $dir, TEMPLATE => '.security-check.ini.XXXXXXXX');
+    while (<DATA>) {
+        next if /^# Some values/ && !$discover;
+        if (/^([A-Z_]+)=ARRAY$/) {
+            my $key = $1;
+            my @items = @{$settings{$key} // []};
+            @items = ('') unless @items;
+            $_ = join '', map { "$key=" . ini_value($_) . "\n" } @items;
+        }
+        s/^([A-Z_]+)=VALUE$/"$1=" . ini_value($settings{$1})/e;
+        print $tmp $_ or fail('Cannot write configuration');
+    }
+    close $tmp or fail('Cannot close configuration');
+    link($tmp->filename, $output) or fail("Destination already exists or cannot be created safely: $output");
+    print "Configuration written to: $output\nReview it, then install it as a root-owned file with mode 0600.\n";
 }
 
-add_common_web_root() {
-    local path=$1 existing
-    [[ -d $path && ! -L $path && $path != *'$'* ]] || return 0
-    path=$(realpath -e -- "$path") || return 0
-    [[ $path != / ]] || return 0
-    # A configured document root takes priority over overlapping guesses.
-    for existing in "${WEB_ROOTS[@]}"; do
-        if [[ $path == "$existing" || $path == "$existing/"* || $existing == "$path/"* ]]; then
-            return 0
-        fi
-    done
-    add_web_root "$path"
-    add_unique COMMON_WEB_ROOTS "$path"
+unless (caller) {
+    eval { main(); 1 } or fail($@);
 }
+1;
+__DATA__
+# Generated by security-check configure.sh; review before use.
+# Keep root-owned with mode 0600. Repeat list keys for multiple values.
+# Some values were discovered locally. They are suggestions, not trust decisions.
+# An empty list setting clears its defaults.
+[security-check]
 
-discover_web_config() {
-    # The optional filesystem prefix is used only by the isolated test harness.
-    local root=${1:-} cfg line path parent base
-    local document_root_re="^[[:space:]]*([Dd][Oo][Cc][Uu][Mm][Ee][Nn][Tt][Rr][Oo][Oo][Tt]|root)[[:space:]]+(\"([^\"]+)\"|'([^']+)'|([^\"';[:space:]]+))"
-    local apache_log_re='^[[:space:]]*(CustomLog|ErrorLog|TransferLog)[[:space:]]+("([^"]+)"|([^"[:space:]]+))'
-    local -a apache_dirs=("$root/etc/apache2" "$root/etc/apache")
-    local -a configs=()
+# Application integrity scope.
+APP_PATHS=ARRAY
+QUICK_APP_PATHS=ARRAY
 
-    for base in "${apache_dirs[@]}"; do
-        for cfg in "$base/apache2.conf" "$base/apache.conf" "$base/httpd.conf" \
-            "$base/sites-enabled/"* "$base/sites_enabled/"* \
-            "$base/conf-enabled/"*.conf; do
-            [[ -f $cfg && -r $cfg ]] && configs+=("$cfg")
-        done
-    done
-    for cfg in "$root/etc/nginx/nginx.conf" "$root/etc/nginx/sites-enabled/"* \
-        "$root/etc/nginx/sites_enabled/"* "$root/etc/nginx/conf.d/"*.conf; do
-        [[ -f $cfg && -r $cfg ]] && configs+=("$cfg")
-    done
-    for cfg in "${configs[@]}"; do
-        while IFS= read -r line || [[ -n $line ]]; do
-            if [[ $line =~ $document_root_re ]]; then
-                path=${BASH_REMATCH[3]:-${BASH_REMATCH[4]:-${BASH_REMATCH[5]}}}
-                add_web_root "$path"
-            fi
-            if [[ ( $cfg == "$root/etc/apache2/"* || $cfg == "$root/etc/apache/"* ) && $line =~ $apache_log_re ]]; then
-                path=${BASH_REMATCH[3]:-${BASH_REMATCH[4]}}
-                case $path in '${APACHE_LOG_DIR}'/*) path="/var/log/apache2/${path#*/}";; esac
-                if [[ $path == /* && $path != *'$'* ]]; then
-                    parent=${path%/*}; [[ -n $parent && $parent != / && -d $parent && ! -L $parent ]] && add_unique APACHE_LOG_DIRS "$parent"
-                    [[ -f $path && ! -L $path ]] && add_unique APACHE_LOGS "$path"
-                fi
-            fi
-        done < "$cfg"
-    done
-    CONFIG_WEB_ROOTS=("${WEB_ROOTS[@]}")
-    # Supplement configured roots with conventional locations. Avoid guessing
-    # a parent directory for a site whose precise public directory is known.
-    for path in "$root/var/www/html" "$root/usr/share/nginx/html"; do
-        add_common_web_root "$path"
-    done
-    for base in "$root/var/www" "$root/srv/www" "$root/opt/www" "$root/data/www"; do
-        [[ -d $base && ! -L $base ]] || continue
-        if [[ -f $base/index.html || -f $base/index.htm || -f $base/index.php ]]; then
-            add_common_web_root "$base"
-        fi
-        for path in "$base/"*; do
-            add_common_web_root "$path"
-        done
-    done
-    [[ -d $root/etc/nginx && ! -L $root/etc/nginx ]] && add_unique QUICK_APP_PATHS "$root/etc/nginx"
-    [[ -d $root/etc/apache && ! -L $root/etc/apache ]] && add_unique QUICK_APP_PATHS "$root/etc/apache"
-    [[ -d $root/var/log/apache2 && ! -L $root/var/log/apache2 ]] && add_unique APACHE_LOG_DIRS "$root/var/log/apache2"
-    return 0
-}
+# Web, immutable-code and upload scope.
+WEB_ROOTS=ARRAY
+WEB_CODE_ROOTS=ARRAY
+WEB_SERVICE_USERS=ARRAY
+UPLOAD_ROOTS=ARRAY
+UPLOAD_EXCLUDE_PATHS=ARRAY
 
-discover_gitea() {
-    local path binary
-    binary=$(command -v gitea 2>/dev/null || true)
-    [[ $binary == /usr/local/* && -f $binary && ! -L $binary ]] && add_unique APP_PATHS "$binary"
-    for path in /etc/gitea /var/lib/gitea/custom/conf; do
-        [[ -d $path && ! -L $path ]] && add_unique APP_PATHS "$path"
-    done
-    for path in /var/log/gitea/gitea.log /var/lib/gitea/log/gitea.log; do
-        [[ -f $path && ! -L $path ]] && add_unique GITEA_LOGS "$path"
-    done
-    GITEA_UNITS=()
-    for path in /etc/systemd/system/gitea.service /usr/lib/systemd/system/gitea.service /lib/systemd/system/gitea.service; do
-        if [[ -f $path ]]; then add_unique GITEA_UNITS gitea.service; break; fi
-    done
-    return 0
-}
+# GNU find -path exclusions. Exclusions reduce monitoring coverage.
+EXCLUDE_PATHS=ARRAY
 
-discover_service_accounts() {
-    local cfg line account
-    WEB_SERVICE_USERS=()
-    getent passwd www-data >/dev/null 2>&1 && add_unique WEB_SERVICE_USERS www-data
-    for cfg in /etc/php/*/fpm/pool.d/*.conf; do
-        [[ -f $cfg && -r $cfg ]] || continue
-        while IFS= read -r line || [[ -n $line ]]; do
-            if [[ $line =~ ^[[:space:]]*user[[:space:]]*=[[:space:]]*([a-zA-Z0-9._-]+) ]]; then
-                account=${BASH_REMATCH[1]}
-                getent passwd "$account" >/dev/null 2>&1 && add_unique WEB_SERVICE_USERS "$account"
-            fi
-        done < "$cfg"
-    done
-    return 0
-}
+# Apache and Gitea log coverage.
+APACHE_LOG_DIRS=ARRAY
+APACHE_VHOST_DIRS=ARRAY
+APACHE_LOGS=ARRAY
+GITEA_LOGS=ARRAY
+GITEA_UNITS=ARRAY
 
-show_suggestions() {
-    local label=$1 name=$2 item
-    local -n values=$name
-    printf '  %s:' "$label" >&2
-    if (( ${#values[@]} )); then
-        for item in "${values[@]}"; do printf ' %q' "$item" >&2; done
-    else
-        printf ' (none found)' >&2
-    fi
-    printf '\n' >&2
-}
+# Successful SSH login and established TCP peer allowlists.
+ALLOWED_SSH_IPS=ARRAY
+ALLOWED_REMOTE_IPS=ARRAY
 
-show_discovery() {
-    printf '\nDiscovery summary (suggestions only):\n' >&2
-    show_suggestions 'Extra application files' APP_PATHS
-    show_suggestions 'Extra quick-check paths' QUICK_APP_PATHS
-    show_suggestions 'Document roots from web server configuration' CONFIG_WEB_ROOTS
-    show_suggestions 'Additional website directories from common locations' COMMON_WEB_ROOTS
-    show_suggestions 'Upload directories' UPLOAD_ROOTS
-    show_suggestions 'Apache log directories' APACHE_LOG_DIRS
-    show_suggestions 'Apache log files' APACHE_LOGS
-    show_suggestions 'Gitea log files' GITEA_LOGS
-    show_suggestions 'Gitea services' GITEA_UNITS
-    show_suggestions 'Web service accounts' WEB_SERVICE_USERS
-    printf 'Allow-lists, exclusions and immutable-code roots are not inferred.\n' >&2
-}
+# Feature switches: 1 enables a check; 0 disables it.
+APACHE_AUTO_LOGS=VALUE
+CHECK_OUTBOUND=VALUE
+OUTBOUND_MODE=VALUE
+CHECK_DPKG=VALUE
+CHECK_UPDATES=VALUE
+APT_MAX_INDEX_AGE_HOURS=48
+UPDATE_MAX_LINES=200
+CHECK_CVE=VALUE
+CVE_BACKEND=auto
+CVE_TIMEOUT=300
+CVE_MAX_LINES=500
+CHECK_TEMP=VALUE
+UPLOAD_QUICK=VALUE
 
-# Allow the discovery functions to be sourced by the isolated test harness.
-if [[ ${BASH_SOURCE[0]} != "$0" ]]; then return 0; fi
-parse_args "$@"
+# Optional email destination. MAIL_REPEAT=0 suppresses unchanged repeat alerts.
+MAIL_TO=VALUE
+MAIL_REPEAT=0
 
-if (( DISCOVER )); then
-    printf 'Running read-only local discovery...\n' >&2
-    discover_web_config
-    discover_gitea
-    discover_service_accounts
-    show_discovery
-fi
+# Only these account names may legitimately have numeric UID 0.
+ALLOWED_UID0=root
 
-ask_yes() {
-    local result=$1 prompt=$2 default=$3 answer suffix
-    [[ $default == 1 ]] && suffix='Y/n' || suffix='y/N'
-    while true; do
-        printf '%s [%s]: ' "$prompt" "$suffix" >&2
-        IFS= read -r answer || die "Input ended before configuration was complete"
-        case ${answer,,} in
-            '') printf -v "$result" '%s' "$default"; return;;
-            y|yes) printf -v "$result" '%s' 1; return;;
-            n|no) printf -v "$result" '%s' 0; return;;
-            *) printf 'Please answer yes or no.\n' >&2;;
-        esac
-    done
-}
+# Journal lookback windows and SSH failure threshold. Times are in minutes.
+SSH_LOOKBACK_MIN=20
+FULL_LOOKBACK_MIN=1500
+SSH_FAIL_THRESHOLD=20
 
-ask_value() {
-    local result=$1 prompt=$2 default=$3 answer
-    printf '%s [%s]: ' "$prompt" "${default:-empty}" >&2
-    IFS= read -r answer || die "Input ended before configuration was complete"
-    printf -v "$result" '%s' "${answer:-$default}"
-}
+# Resource limits: log lines, maximum PHP file bytes and per-command timeout seconds.
+LOG_TAIL_LINES=2000
+WEB_MAX_BYTES=2097152
+SCAN_TIMEOUT=1800
 
-ask_list() {
-    local result=$1 label=$2 kind=$3 answer
-    local -n values=$result
-    printf '\n%s\n' "$label" >&2
-    if (( ${#values[@]} )); then
-        printf 'Current suggestions:' >&2
-        for answer in "${values[@]}"; do printf ' %q' "$answer" >&2; done
-        printf '\n' >&2
-        local keep
-        ask_yes keep 'Keep these suggestions?' 1
-        (( keep )) || values=()
-    fi
-    printf 'Enter one additional value per line, or press Enter to continue.\n' >&2
-    while true; do
-        printf '> ' >&2
-        IFS= read -r answer || die "Input ended before configuration was complete"
-        [[ -n $answer ]] || return 0
-        case $kind in
-            path)
-                [[ $answer == /* && $answer != / ]] || { printf 'Enter an absolute path other than /.\n' >&2; continue; };;
-            token)
-                [[ $answer != *[[:space:]]* ]] || { printf 'This value must not contain whitespace.\n' >&2; continue; };;
-        esac
-        add_unique "$result" "$answer"
-    done
-}
+# Configuration paths included in every quick integrity snapshot.
+WEB_CONFIG_PATHS=/etc/apache2
+WEB_CONFIG_PATHS=/etc/php
 
-section() {
-    printf '\n=== %s ===\n%s\n' "$1" "$2" >&2
-}
+# Apache log base directory and 5xx warning threshold per scanned log tail.
+APACHE_DEFAULT_LOG_DIR=/var/log/apache2
+APACHE_5XX_THRESHOLD=50
 
-if (( ! USE_DEFAULTS )); then
-    printf 'security-check configuration wizard\n'
-    printf 'This wizard creates a new file and never changes an existing configuration.\n'
-    printf 'Standard checks already cover system configuration (/etc), SSH, accounts,\n'
-    printf 'systemd, /usr/local, /boot, listening ports and package updates.\n'
-    printf 'Extra application paths are optional. Review discovered web roots and upload directories.\n'
-    printf 'Recommended settings enable the standard checks and discovered paths.\n'
-    printf 'CVE checks, network allowlists and additional exclusions remain optional.\n'
-    printf 'Press Enter at the following question to accept the suggested settings.\n'
-    ask_yes CUSTOMIZE 'Customize paths and advanced checks first?' 0
-    if (( CUSTOMIZE )); then
-
-        section 'Integrity scan scope' 'Full scans hash application paths. Quick paths are checked every quick run.'
-        printf 'A baseline is a saved list of file hashes used to detect later changes.\n' >&2
-        ask_list APP_PATHS 'Extra application code/configuration outside the standard paths (e.g. /opt/my-app or /srv/my-app/config). Skip if unsure.' path
-        ask_list QUICK_APP_PATHS 'Extra critical files to check every 15 minutes (e.g. /opt/my-app/config.ini). Skip if unsure.' path
-
-        section 'Web application scope' 'Web roots receive PHP pattern checks. Immutable code is also checked for unsafe write permissions.'
-        ask_list WEB_ROOTS 'Directories containing website files (e.g. /var/www/html).' path
-        ask_list WEB_CODE_ROOTS 'Code directories intended to be read-only for the web service account (e.g. /var/www/html/src). Skip if unsure.' path
-        ask_list UPLOAD_ROOTS 'Directories for user-uploaded files (e.g. /var/www/html/uploads). These receive separate suspicious-file checks.' path
-        ask_list EXCLUDE_PATHS 'Paths or GNU find -path patterns to exclude from baselines and web scans. Exclusions reduce coverage.' path
-        ask_list UPLOAD_EXCLUDE_PATHS 'Paths to exclude only from the dedicated upload scan.' path
-
-        section 'Apache logging' 'Log scans inspect bounded tails. Vhost directories are checked for log files not covered by the scan.'
-        ask_yes APACHE_AUTO_LOGS 'Automatically discover Apache logs under /var/log/apache2?' 1
-        ask_list APACHE_LOG_DIRS 'Additional directories containing Apache logs.' path
-        ask_list APACHE_VHOST_DIRS 'Additional directories containing Apache virtual-host configuration files.' path
-        ask_list APACHE_LOGS 'Specific Apache log files not covered by directory discovery.' path
-
-        section 'Gitea logging' 'Configure only the logs and systemd units that exist on this system.'
-        ask_list GITEA_LOGS 'Specific Gitea log files.' path
-        (( DISCOVER )) || GITEA_UNITS=()
-        ask_list GITEA_UNITS 'Gitea systemd unit names, for example gitea.service.' token
-
-        section 'Accounts and SSH' 'Service accounts are used for permission checks. A non-empty SSH allowlist flags successful logins from other addresses.'
-        (( DISCOVER )) || WEB_SERVICE_USERS=()
-        ask_list WEB_SERVICE_USERS 'Web or PHP service account names, for example www-data.' token
-        ask_list ALLOWED_SSH_IPS 'Allowed source IP addresses for successful SSH logins. Exact addresses only.' token
-
-        section 'Network peers' 'This is a point-in-time socket heuristic, not a firewall or complete network-flow monitor.'
-        ask_yes CHECK_OUTBOUND 'Compare established TCP peers with an allowlist?' 0
-        if (( CHECK_OUTBOUND )); then
-            printf 'likely-outbound ignores connections whose local port is also listening; all includes incoming connections.\n' >&2
-            ask_value OUTBOUND_MODE 'Network mode: likely-outbound or all' likely-outbound
-            [[ $OUTBOUND_MODE == likely-outbound || $OUTBOUND_MODE == all ]] || die "Invalid network mode"
-            ask_list ALLOWED_REMOTE_IPS 'Allowed remote IP addresses. Use exact numeric addresses; CIDR and DNS names are not supported.' token
-        fi
-
-        section 'Additional checks and notifications' 'These checks only report findings; they do not modify files, packages or processes.'
-        ask_yes CHECK_DPKG 'Run local dpkg verification during full scans?' 1
-        printf 'The APT update check simulates dist-upgrade with existing indexes; it does not refresh or install anything.\n' >&2
-        ask_yes CHECK_UPDATES 'Report pending package upgrades, stale indexes and required reboots?' 1
-        printf 'The optional CVE check uses vendor-aware tools and may fetch current security metadata.\n' >&2
-        printf 'Exact Debian requires debsecan; exact Ubuntu requires the Ubuntu Pro Client (pro). Derivatives are not auto-classified.\n' >&2
-        ask_yes CHECK_CVE 'Check installed distribution packages for open vulnerabilities during full scans?' 0
-        ask_yes CHECK_TEMP 'Report executable files in temporary directories?' 1
-        ask_yes UPLOAD_QUICK 'Traverse configured upload directories during quick scans?' 1
-    fi
-    printf 'Email is optional and requires a working local sendmail-compatible mail transfer agent.\n' >&2
-    ask_value MAIL_TO 'Single notification email address' ''
-    [[ -z $MAIL_TO || $MAIL_TO =~ ^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+$ ]] || die "Invalid email address"
-fi
-
-write_array() {
-    local name=$1 item
-    shift
-    printf '%s=(' "$name"
-    for item; do printf ' %q' "$item"; done
-    printf ' )\n'
-}
-
-tmp=$(mktemp "$output_dir/.security-check.conf.XXXXXXXX") || die "Cannot create temporary file"
-trap 'rm -f -- "$tmp"' EXIT
-chmod 0600 "$tmp"
-{
-    printf '%s\n' '# Generated by security-check configure.sh; review before use.'
-    printf '%s\n' '# This file is sourced as trusted root-owned Bash and must remain mode 0600.'
-    if (( DISCOVER )); then
-        printf '%s\n' '# Some values were discovered locally. They are suggestions, not trust decisions.'
-    fi
-    printf '%s\n' '# Empty arrays disable the corresponding optional scan scope.' ''
-    printf '%s\n' '# Application integrity scope.'
-    write_array APP_PATHS "${APP_PATHS[@]}"
-    write_array QUICK_APP_PATHS "${QUICK_APP_PATHS[@]}"
-    printf '%s\n' '' '# Web, immutable-code and upload scope.'
-    write_array WEB_ROOTS "${WEB_ROOTS[@]}"
-    write_array WEB_CODE_ROOTS "${WEB_CODE_ROOTS[@]}"
-    write_array WEB_SERVICE_USERS "${WEB_SERVICE_USERS[@]}"
-    write_array UPLOAD_ROOTS "${UPLOAD_ROOTS[@]}"
-    write_array UPLOAD_EXCLUDE_PATHS "${UPLOAD_EXCLUDE_PATHS[@]}"
-    printf '%s\n' '' '# GNU find -path exclusions. Exclusions reduce monitoring coverage.'
-    write_array EXCLUDE_PATHS "${EXCLUDE_PATHS[@]}"
-    printf '%s\n' '' '# Apache and Gitea log coverage.'
-    write_array APACHE_LOG_DIRS "${APACHE_LOG_DIRS[@]}"
-    write_array APACHE_VHOST_DIRS "${APACHE_VHOST_DIRS[@]}"
-    write_array APACHE_LOGS "${APACHE_LOGS[@]}"
-    write_array GITEA_LOGS "${GITEA_LOGS[@]}"
-    write_array GITEA_UNITS "${GITEA_UNITS[@]}"
-    printf '%s\n' '' '# Successful SSH login and established TCP peer allowlists.'
-    write_array ALLOWED_SSH_IPS "${ALLOWED_SSH_IPS[@]}"
-    write_array ALLOWED_REMOTE_IPS "${ALLOWED_REMOTE_IPS[@]}"
-    printf '%s\n' '' '# Feature switches: 1 enables a check; 0 disables it.'
-    printf 'APACHE_AUTO_LOGS=%d\n' "$APACHE_AUTO_LOGS"
-    printf 'CHECK_OUTBOUND=%d\n' "$CHECK_OUTBOUND"
-    printf 'OUTBOUND_MODE=%q\n' "$OUTBOUND_MODE"
-    printf 'CHECK_DPKG=%d\n' "$CHECK_DPKG"
-    printf 'CHECK_UPDATES=%d\n' "$CHECK_UPDATES"
-    printf '%s\n' 'APT_MAX_INDEX_AGE_HOURS=48' 'UPDATE_MAX_LINES=200'
-    printf 'CHECK_CVE=%d\n' "$CHECK_CVE"
-    printf '%s\n' 'CVE_BACKEND=auto' 'CVE_TIMEOUT=300' 'CVE_MAX_LINES=500'
-    printf 'CHECK_TEMP=%d\n' "$CHECK_TEMP"
-    printf 'UPLOAD_QUICK=%d\n' "$UPLOAD_QUICK"
-    printf '%s\n' '' '# Optional email destination. MAIL_REPEAT=0 suppresses unchanged repeat alerts.'
-    printf 'MAIL_TO=%q\n' "$MAIL_TO"
-    printf '%s\n' 'MAIL_REPEAT=0'
-    printf '%s\n' '' '# Only these account names may legitimately have numeric UID 0.'
-    printf '%s\n' 'ALLOWED_UID0=(root)'
-    printf '%s\n' '' '# Journal lookback windows and SSH failure threshold. Times are in minutes.'
-    printf '%s\n' 'SSH_LOOKBACK_MIN=20' 'FULL_LOOKBACK_MIN=1500' 'SSH_FAIL_THRESHOLD=20'
-    printf '%s\n' '' '# Resource limits: log lines, maximum PHP file bytes and per-command timeout seconds.'
-    printf '%s\n' 'LOG_TAIL_LINES=2000' 'WEB_MAX_BYTES=2097152' 'SCAN_TIMEOUT=1800'
-    printf '%s\n' '' '# Configuration paths included in every quick integrity snapshot.'
-    printf '%s\n' 'WEB_CONFIG_PATHS=(/etc/apache2 /etc/php)'
-    printf '%s\n' '' '# Apache log base directory and 5xx warning threshold per scanned log tail.'
-    printf '%s\n' 'APACHE_DEFAULT_LOG_DIR=/var/log/apache2' 'APACHE_5XX_THRESHOLD=50'
-    printf '%s\n' '' '# Quick upload lookback in minutes and content prefix inspected in bytes.'
-    printf '%s\n' 'UPLOAD_LOOKBACK_MIN=30' 'UPLOAD_SAMPLE_BYTES=65536'
-} > "$tmp"
-
-bash -n "$tmp" || die "Generated configuration has invalid Bash syntax"
-ln -T -- "$tmp" "$OUTPUT" || die "Destination already exists or cannot be created safely: $OUTPUT"
-rm -- "$tmp"
-trap - EXIT
-printf 'Configuration written to: %s\n' "$OUTPUT"
-printf 'Review it, then install it as a root-owned file with mode 0600.\n'
+# Quick upload lookback in minutes and content prefix inspected in bytes.
+UPLOAD_LOOKBACK_MIN=30
+UPLOAD_SAMPLE_BYTES=65536

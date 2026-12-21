@@ -1,799 +1,946 @@
-#!/bin/bash
-# security-check 1.2.1 -- local, read-only-oriented Linux intrusion detection.
-#
-# Purpose
-#   Compare security-relevant filesystem, account and listening-port state with
-#   a manually approved baseline, and supplement that comparison with bounded
-#   heuristic checks of processes, logs, uploads and package metadata.
-#
-# Trust model
-#   Run as root on Debian-family systems. The configuration is sourced as Bash,
-#   so it must be a regular, root-owned file that is not group/world-writable.
-#   Candidates are never trusted automatically: an operator must review a
-#   candidate and approve its exact SHA-256 digest. Local results are not
-#   trustworthy after a root compromise; preserve and verify them externally.
-#
-# Side effects
-#   This script does not quarantine files, stop processes, change firewall or
-#   application settings, or remediate findings. It only creates private state,
-#   temporary files, candidate baselines, an audit log and optional mail state.
-#
-# Main flow
-#   read_config -> snapshot -> compare with approved candidate -> heuristics
-#   -> report/log -> optional notification. See README.md for installation,
-#   operation, limitations and the precise meaning of the exit statuses.
-set -u
-set -o pipefail
-export PATH=/usr/sbin:/usr/bin:/sbin:/bin LC_ALL=C
-umask 077
+#!/usr/bin/perl
+# Local read-only intrusion checks. Only explicit approval changes the baseline.
+use strict;
+use warnings;
+use feature 'say';
+use Digest::SHA qw(sha256_hex);
+use Fcntl qw(:flock :mode O_RDONLY O_NOFOLLOW O_NONBLOCK);
+use File::Temp;
+use POSIX qw(strftime _exit);
+use Sys::Hostname;
+use Cwd 'abs_path';
 
-# Fixed installation paths. Tests override these after sourcing this file.
-VERSION=1.2.1
-CONFIG=/etc/security-check/security.conf
-STATE=/var/lib/security-check
-LOG=/var/log/security-check
-WARN=0
-ERROR=0
-MODE=
-WORK=
-REPORT=
-HOST_ID=
-BASELINE=
-# Configuration defaults. The config is trusted root-owned Bash.
-QUICK_PATHS=(/etc/passwd /etc/group /etc/shadow /etc/gshadow /etc/sudoers /etc/sudoers.d /etc/ssh /etc/pam.d /etc/ld.so.preload /etc/ld.so.conf.d /etc/crontab /etc/cron.d /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly /var/spool/cron /var/spool/at /etc/systemd/system /etc/systemd/user /run/systemd/system /etc/systemd/system-generators /etc/init.d /etc/rc.local /root/.ssh /etc/anacrontab /etc/profile /etc/profile.d /etc/bash.bashrc /etc/apt/apt.conf.d /etc/udev/rules.d /etc/systemd/user-generators)
-FULL_PATHS=(/etc /usr/local/bin /usr/local/sbin /usr/local/lib /usr/lib/systemd/system /usr/lib/systemd/system-generators /boot)
-APP_PATHS=()
-QUICK_APP_PATHS=()
-WEB_CONFIG_PATHS=(/etc/apache2 /etc/php)
-WEB_CODE_ROOTS=()
-WEB_SERVICE_USERS=(www-data)
-UPLOAD_ROOTS=()
-UPLOAD_EXCLUDE_PATHS=()
-UPLOAD_QUICK=1
-UPLOAD_LOOKBACK_MIN=30
-UPLOAD_SAMPLE_BYTES=65536
-SUID_ROOTS=(/)
-WEB_ROOTS=()
-EXCLUDE_PATHS=()
-ALLOWED_UID0=(root)
-ALLOWED_SSH_IPS=()
-ALLOWED_REMOTE_IPS=()
-APACHE_LOGS=()
-APACHE_LOG_DIRS=()
-APACHE_VHOST_DIRS=()
-APACHE_DEFAULT_LOG_DIR=/var/log/apache2
-APACHE_AUTO_LOGS=1
-APACHE_5XX_THRESHOLD=50
-GITEA_LOGS=()
-GITEA_UNITS=(gitea.service)
-SSH_UNITS=(ssh.service sshd.service)
-SSH_LOOKBACK_MIN=20
-FULL_LOOKBACK_MIN=1500
-SSH_FAIL_THRESHOLD=20
-LOG_TAIL_LINES=2000
-WEB_MAX_BYTES=2097152
-SCAN_TIMEOUT=1800
-MAIL_TO=
-MAIL_REPEAT=0
-CHECK_DPKG=1
-CHECK_UPDATES=1
-APT_MAX_INDEX_AGE_HOURS=48
-UPDATE_MAX_LINES=200
-CHECK_CVE=0
-CVE_BACKEND=auto
-CVE_TIMEOUT=300
-CVE_MAX_LINES=500
-CHECK_TEMP=1
-CHECK_OUTBOUND=0
-OUTBOUND_MODE=all
+umask 0077;
+$ENV{PATH} = '/usr/sbin:/usr/bin:/sbin:/bin';
+$ENV{LC_ALL} = 'C';
+our $VERSION = '1.2.1';
+our $CONFIG = '/etc/security-check/security.ini';
+our $STATE = '/var/lib/security-check';
+our $LOG = '/var/log/security-check';
+my ($work, $host, $config_hash, %cfg);
+my ($warnings, $errors) = (0, 0);
+my @quick = qw(quick.tsv ports.tsv accounts.tsv);
+my @full = (@quick, qw(full.tsv privileged.tsv));
+my $valid_id = qr/\A[0-9]{8}T[0-9]{6}Z-[a-zA-Z0-9]+\z/;
+my $valid_hash = qr/\A[a-f0-9]{64}\z/;
 
-# ---------------------------------------------------------------------------
-# Output, validation and configuration
-# ---------------------------------------------------------------------------
+sub note { say "INFO  @_" }
+sub finding { ++$warnings; say "WARN  @_" }
+sub error { ++$errors; say "ERROR @_"; return }
+sub fail { die "@_\n" }
+sub utc { strftime($_[0] // '%FT%TZ', gmtime) }
+sub list { map { @{$cfg{$_}} } @_ }
+sub allowed { my ($key, $value) = @_; return scalar grep { $_ eq $value } list($key) }
 
-say() { printf '%s\n' "$*"; }
-note() { say "INFO  $*"; }
-warn() { WARN=$((WARN+1)); say "WARN  $*"; }
-err() { ERROR=$((ERROR+1)); say "ERROR $*"; }
-die() { say "ERROR $*" >&2; exit 2; }
-quote() { printf '%q' "$1"; }
-contains() { local needle=$1 item; shift; for item; do [[ $needle == "$item" ]] && return 0; done; return 1; }
-trusted() {
-    local f=$1 own mode
-    [[ -f $f && ! -L $f ]] || return 1
-    read -r own mode < <(stat -c '%u %a' -- "$f") || return 1
-    [[ $own == 0 && $mode =~ ^[0-7]+$ ]] && (( (8#$mode & 022) == 0 ))
-}
-private_dir() {
-    local d=$1 mode own
-    [[ -d $d && ! -L $d ]] || return 1
-    read -r own mode < <(stat -c '%u %a' -- "$d") || return 1
-    [[ $own == 0 && $mode == 700 ]]
-}
-read_config() {
-    local v p
-    trusted "$CONFIG" || die "Missing or insecure configuration: $CONFIG"
-    # shellcheck source=/dev/null
-    CONFIG_HASH=$(sha256sum < "$CONFIG") || die "Cannot hash configuration"
-    source "$CONFIG" || die "Configuration failed"
-    for v in SSH_LOOKBACK_MIN FULL_LOOKBACK_MIN SSH_FAIL_THRESHOLD LOG_TAIL_LINES WEB_MAX_BYTES SCAN_TIMEOUT UPLOAD_LOOKBACK_MIN UPLOAD_SAMPLE_BYTES APACHE_5XX_THRESHOLD APT_MAX_INDEX_AGE_HOURS UPDATE_MAX_LINES CVE_TIMEOUT CVE_MAX_LINES; do
-        [[ ${!v} =~ ^[1-9][0-9]{0,8}$ ]] || die "Invalid numeric setting: $v"
-    done
-    for v in MAIL_REPEAT CHECK_DPKG CHECK_UPDATES CHECK_CVE CHECK_TEMP CHECK_OUTBOUND APACHE_AUTO_LOGS UPLOAD_QUICK; do
-        [[ ${!v} == 0 || ${!v} == 1 ]] || die "Invalid switch: $v"
-    done
-    [[ $OUTBOUND_MODE == all || $OUTBOUND_MODE == likely-outbound ]] || die "Invalid OUTBOUND_MODE"
-    [[ $CVE_BACKEND == auto || $CVE_BACKEND == debsecan || $CVE_BACKEND == ubuntu-pro ]] || die "Invalid CVE_BACKEND"
-    for p in "${QUICK_PATHS[@]}" "${FULL_PATHS[@]}" "${APP_PATHS[@]}" "${WEB_ROOTS[@]}" "${APACHE_LOGS[@]}" "${GITEA_LOGS[@]}" "${QUICK_APP_PATHS[@]}" "${WEB_CONFIG_PATHS[@]}" "${WEB_CODE_ROOTS[@]}" "${UPLOAD_ROOTS[@]}" "${APACHE_LOG_DIRS[@]}" "${APACHE_VHOST_DIRS[@]}" "$APACHE_DEFAULT_LOG_DIR"; do
-        [[ $p == /* && $p != / ]] || die "Path must be absolute and not /: $p"
-    done
-    for p in "${SUID_ROOTS[@]}"; do [[ $p == /* ]] || die "Invalid SUID root: $p"; done
-    [[ -z $MAIL_TO || $MAIL_TO =~ ^[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+$ ]] || die "MAIL_TO must be one email address"
+sub trusted {
+    my @s = lstat $_[0];
+    return @s && S_ISREG($s[2]) && !$s[4] && !($s[2] & 0022);
 }
 
-# ---------------------------------------------------------------------------
-# Snapshot and baseline primitives
-# ---------------------------------------------------------------------------
-
-# Every manifest line is stable and has an escaped pathname. Only hashes,
-# link targets and metadata are retained, never file contents.
-record() {
-    local p=$1 meta hash target before after
-    meta=$(stat -c '%F|%a|%u|%g' -- "$p") || return 1
-    if [[ -L $p ]]; then
-        target=$(readlink -z -- "$p" | sha256sum) || return 1
-        hash=${target%% *}
-    elif [[ -f $p ]]; then
-        before=$(stat -c "%s|%y|%z|%i" -- "$p") || return 1
-        hash=$(sha256sum < "$p") || return 1
-        after=$(stat -c "%s|%y|%z|%i" -- "$p") || return 1
-        [[ $before == "$after" ]] || return 1
-        hash=${hash%% *}
-    else
-        hash=-
-    fi
-    printf '%q\t%s\t%s\n' "$p" "$meta" "$hash"
-}
-# GNU find -P, one filesystem per configured root; exclusions prune traversal.
-walk() {
-    local root=$1 out=$2 p
-    local -a filters=()
-    for p in "${EXCLUDE_PATHS[@]}"; do
-        (( ${#filters[@]} )) && filters+=(-o)
-        filters+=(-path "$p")
-    done
-    if (( ${#filters[@]} )); then
-        timeout "$SCAN_TIMEOUT" find -P "$root" -xdev \( "${filters[@]}" \) -prune -o -print0 > "$out"
-    else
-        timeout "$SCAN_TIMEOUT" find -P "$root" -xdev -print0 > "$out"
-    fi
-}
-manifest() {
-    local out=$1 root p bad=0
-    shift
-    : > "$out.raw" || { err "Cannot create manifest"; return 1; }
-    for root; do
-        if [[ ! -e $root && ! -L $root ]]; then
-            printf '%q\tMISSING\t-\n' "$root" >> "$out.raw" || { err "Cannot write manifest"; return 1; }
-            continue
-        fi
-        if ! walk "$root" "$WORK/paths"; then err "Incomplete traversal: $(quote "$root")"; bad=1; continue; fi
-        while IFS= read -r -d '' p; do
-            if ! record "$p" >> "$out.raw"; then
-                err "Cannot record: $(quote "$p")"; bad=1
-            fi
-        done < "$WORK/paths"
-    done
-    sort -u "$out.raw" > "$out" || { err "Cannot sort manifest"; return 1; }
-    (( bad == 0 ))
-}
-ssh_home_paths() {
-    local name x uid gid desc home shell
-    while IFS=: read -r name x uid gid desc home shell; do
-        [[ $home == /* && $home != / ]] || continue
-        # Include missing files as well, so creation is detectable.
-        printf '%s\0' "$home/.ssh/authorized_keys" "$home/.ssh/authorized_keys2" "$home/.ssh/rc" "$home/.config/systemd/user"
-        case "$shell" in */bash|*/sh|*/dash|*/zsh|*/fish|*/ksh)
-            printf '%s\0' "$home/.profile" "$home/.bashrc" "$home/.bash_profile" "$home/.zshrc" "$home/.config/autostart"
-        esac
-    done < /etc/passwd
-}
-ports() {
-    local out=$1
-    if ! ss -H -lntu > "$WORK/ss"; then err "ss listening sockets failed"; return 1; fi
-    # Drop queues, peer addresses and volatile PIDs; preserve protocol and bind.
-    awk '{print $1 "\t" $5}' "$WORK/ss" | sort -u > "$out" || { err "Socket inventory failed"; return 1; }
-}
-snapshot() {
-    local dest=$1 type=$2
-    local -a homes=()
-    mkdir -p -- "$dest" || { err "Cannot create snapshot"; return 1; }
-    mapfile -d '' -t homes < <(ssh_home_paths)
-    manifest "$dest/quick.tsv" "${QUICK_PATHS[@]}" "${homes[@]}" "${WEB_CONFIG_PATHS[@]}" "${QUICK_APP_PATHS[@]}"
-    ports "$dest/ports.tsv"
-    if ! { awk -F: '{printf "USER\t%s\t%s\t%s\t%s\t%s\n",$1,$3,$4,$6,$7}' /etc/passwd &&
-           awk -F: '{printf "GROUP\t%s\t%s\t%s\n",$1,$3,$4}' /etc/group; } | sort -u > "$dest/accounts.tsv"; then
-        err "Account inventory failed"
-    fi
-    if [[ $type == full ]]; then
-        manifest "$dest/full.tsv" "${FULL_PATHS[@]}" "${APP_PATHS[@]}" "${WEB_ROOTS[@]}" "${WEB_CODE_ROOTS[@]}"
-        # Privileged files on the root filesystem and explicitly configured
-        # filesystems (not followed across other mountpoints).
-        local r p meta
-        : > "$dest/privileged.tsv.raw" || { err "Cannot create privileged inventory"; return 1; }
-        for r in "${SUID_ROOTS[@]}"; do
-            [[ -d $r && ! -L $r ]] || { err "Invalid SUID scan root: $(quote "$r")"; continue; }
-            if ! timeout "$SCAN_TIMEOUT" find -P "$r" -xdev -type f -perm /6000 -print0 > "$WORK/suid"; then
-                err "Incomplete SUID/SGID search: $(quote "$r")"; continue
-            fi
-            while IFS= read -r -d '' p; do
-                meta=$(stat -c '%a|%u|%g' -- "$p") || { err "Cannot stat privileged file: $(quote "$p")"; continue; }
-                printf '%q\t%s\n' "$p" "$meta" >> "$dest/privileged.tsv.raw" || { err "Cannot write privileged inventory"; return 1; }
-            done < "$WORK/suid"
-        done
-        sort -u "$dest/privileged.tsv.raw" > "$dest/privileged.tsv" || err "Cannot sort privileged inventory"
-    fi
-    printf '%s\n' "$HOST_ID" > "$dest/host" || err "Cannot record host"
-    sha256sum < "$CONFIG" > "$dest/config.sha256" || err "Cannot record configuration digest"
-    [[ $(cat "$dest/config.sha256") == "$CONFIG_HASH" ]] || err "Configuration changed during scan"
-    # No intermediate files in candidate/snapshot bundles.
-    local raw
-    for raw in "$dest"/*.raw; do [[ -f $raw ]] && rm -- "$raw"; done
-    return 0
-}
-compare() {
-    local old=$1 new=$2 name=$3 rc
-    if [[ ! -f $old || ! -f $new ]]; then err "Missing manifest $name"; return; fi
-    diff -u --label "approved/$name" --label "current/$name" "$old" "$new" > "$WORK/diff"
-    rc=$?
-    case $rc in
-        0) note "$name unchanged";;
-        1) warn "$name differs (added +, removed -)"; cat "$WORK/diff";;
-        *) err "Comparison failed: $name";;
-    esac
-}
-candidate_digest() {
-    local d=$1 f
-    (
-        cd -- "$d" || exit 1
-        for f in host config.sha256 quick.tsv ports.tsv accounts.tsv full.tsv privileged.tsv; do
-            [[ -f $f && ! -L $f ]] || exit 1
-            sha256sum -- "$f" || exit 1
-        done
-    ) | sha256sum | awk '{print $1}'
-}
-valid_id() { [[ $1 =~ ^[0-9]{8}T[0-9]{6}Z-[a-zA-Z0-9]+$ ]]; }
-get_baseline() {
-    BASELINE=
-    [[ -e $STATE/current || -L $STATE/current ]] || return 0
-    [[ -f $STATE/current && ! -L $STATE/current ]] || return 1
-    local id approved extra
-    read -r id approved extra < "$STATE/current" || return 1
-    valid_id "$id" && [[ $approved =~ ^[a-f0-9]{64}$ && -z $extra ]] || return 1
-    BASELINE=$STATE/candidates/$id
-    private_dir "$BASELINE" || return 1
-    [[ $(cat "$BASELINE/host") == "$HOST_ID" ]] || return 1
-    local digest
-    digest=$(candidate_digest "$BASELINE") || return 1
-    [[ $digest == "$approved" ]]
+sub private_dir {
+    my @s = lstat $_[0];
+    return @s && S_ISDIR($s[2]) && !$s[4] && ($s[2] & 07777) == 0700;
 }
 
-# ---------------------------------------------------------------------------
-# Live host and log heuristics
-#
-# These checks produce leads, not proof of compromise. A warning can be caused
-# by legitimate administration or traffic; absence of warnings proves nothing.
-# ---------------------------------------------------------------------------
-
-processes() {
-    local p exe
-    for p in /proc/[0-9]*/exe; do
-        exe=$(readlink -- "$p" 2>/dev/null) || continue
-        case "$exe" in
-            /tmp/*|/var/tmp/*|/dev/shm/*|/memfd:*|memfd:*)
-                warn "Process ${p#/proc/}: unusual executable $(quote "$exe")";;
-            *' (deleted)')
-                warn "Process ${p#/proc/}: deleted executable $(quote "$exe") (also possible after updates)";;
-        esac
-    done
-    if (( CHECK_TEMP )); then
-        local r
-        for r in /tmp /var/tmp /dev/shm; do
-            [[ -d $r ]] || continue
-            if ! timeout "$SCAN_TIMEOUT" find -P "$r" -xdev -type f -perm /111 -print0 > "$WORK/temp"; then err "Incomplete temporary-file scan: $r"; continue; fi
-            while IFS= read -r -d '' p; do
-                local ex skip=0
-                for ex in "${EXCLUDE_PATHS[@]}"; do [[ $p == $ex ]] && skip=1; done
-                (( skip )) || warn "Executable in temporary location: $(quote "$p")"
-            done < "$WORK/temp"
-        done
-    fi
-}
-accounts() {
-    local user
-    while IFS= read -r user; do
-        contains "$user" "${ALLOWED_UID0[@]}" || warn "Unexpected UID 0 account: $(quote "$user")"
-    done < <(awk -F: '$3 == 0 {print $1}' /etc/passwd)
-    if [[ -e /etc/ld.so.preload ]]; then warn "/etc/ld.so.preload exists; review legitimate preload configuration"; fi
-}
-ssh_logs() {
-    local -a args=()
-    local unit count ip user line
-    for unit in "${SSH_UNITS[@]}"; do args+=(-u "$unit"); done
-    (( ${#args[@]} )) || { note "SSH journal scan disabled"; return; }
-    if ! journalctl --since "$SSH_LOOKBACK_MIN minutes ago" --no-pager -q -o cat "${args[@]}" > "$WORK/ssh"; then
-        err "Cannot read SSH journal"; return
-    fi
-    [[ -s $WORK/ssh ]] || note "No SSH journal entries in lookback; verify logging if unexpected"
-    count=$(grep -Eic 'Failed password|Invalid user|authentication failure|Failed publickey' "$WORK/ssh")
-    note "SSH failure-related messages in last $SSH_LOOKBACK_MIN minutes: $count"
-    if (( count >= SSH_FAIL_THRESHOLD )); then warn "SSH failure-message threshold reached: $count"; fi
-    while IFS= read -r line; do
-        if [[ $line =~ Accepted[[:space:]]+[^[:space:]]+[[:space:]]+for[[:space:]]+([^[:space:]]+)[[:space:]]+from[[:space:]]+([^[:space:]]+) ]]; then
-            user=${BASH_REMATCH[1]}; ip=${BASH_REMATCH[2]}
-            if [[ $user == root ]] || { (( ${#ALLOWED_SSH_IPS[@]} )) && ! contains "$ip" "${ALLOWED_SSH_IPS[@]}"; }; then
-                warn "SSH accepted login: user=$(quote "$user") ip=$(quote "$ip")"
-            else
-                note "SSH accepted login: user=$(quote "$user") ip=$(quote "$ip")"
-            fi
-        fi
-    done < "$WORK/ssh"
-}
-# Socket inventory is a momentary observation, not an actual flow direction.
-# A local port also listening is conservatively considered likely inbound.
-outbound() {
-    (( CHECK_OUTBOUND )) || return 0
-    local peer ip local_ep local_port process row
-    local -a listeners=()
-    if [[ $OUTBOUND_MODE == likely-outbound ]]; then
-        [[ -f $WORK/current/ports.tsv ]] || { err "No listening inventory for outbound classification"; return; }
-        mapfile -t listeners < <(awk '$1 == "tcp" { sub(/^.*:/,"",$2); print $2 }' "$WORK/current/ports.tsv" | sort -u)
-    fi
-    if ! ss -H -ntp state established > "$WORK/out"; then err "Established TCP inventory failed"; return; fi
-    # state filter usually omits the State field; accept optional ESTAB prefix.
-    while IFS= read -r row; do
-        [[ -n $row ]] || continue
-        if [[ $row == ESTAB* ]]; then row=${row#ESTAB}; fi
-        read -r _ _ local_ep peer process <<< "$row"
-        if [[ ! ${local_ep:-} =~ :[0-9]+$ || ! ${peer:-} =~ :[0-9]+$ ]]; then
-            err "Unrecognized established TCP socket output"; continue
-        fi
-        local_port=${local_ep##*:}
-        if [[ $OUTBOUND_MODE == likely-outbound ]] && contains "$local_port" "${listeners[@]}"; then continue; fi
-        ip=${peer%:*}; ip=${ip#\[}; ip=${ip%\]}
-        case "$ip" in 127.*|::1|::ffff:127.*) continue;; esac
-        contains "$ip" "${ALLOWED_REMOTE_IPS[@]}" || warn "Established TCP peer outside allowlist ($OUTBOUND_MODE; direction heuristic): $(quote "$peer") local=$(quote "$local_ep") process=$(quote "${process:-unknown}")"
-    done < "$WORK/out"
-}
-# Log scanners inspect bounded tails and report counts only. Raw, potentially
-# attacker-controlled log lines are neither printed nor evaluated as shell.
-# Counts are heuristic.
-log_matches() {
-    local file=$1 label=$2 regex=$3 n rc
-    if [[ ! -f $file ]]; then err "$label log unavailable: $(quote "$file")"; return; fi
-    if ! tail -n "$LOG_TAIL_LINES" -- "$file" > "$WORK/logtail"; then err "Cannot read $label log: $(quote "$file")"; return; fi
-    n=$(grep -Eic -- "$regex" "$WORK/logtail"); rc=$?
-    (( rc <= 1 )) || { err "$label pattern scan failed"; return; }
-    if (( n )); then warn "$label: $n matching lines in last $LOG_TAIL_LINES lines of $(quote "$file")"; else note "$label: no pattern matches in $(quote "$file")"; fi
-}
-# Static coverage advisory for explicitly declared vhost log directives.
-# No Apache config is executed or loaded; arbitrary log paths are not
-# opened on the basis of config text alone.
-apache_vhost_coverage() {
-    local r p cfg line declared
-    local -a dirs=("${APACHE_VHOST_DIRS[@]}") monitored=("$@") reviewed=()
-    local directive='^[[:space:]]*([Cc][Uu][Ss][Tt][Oo][Mm][Ll][Oo][Gg]|[Ee][Rr][Rr][Oo][Rr][Ll][Oo][Gg]|[Tt][Rr][Aa][Nn][Ss][Ff][Ee][Rr][Ll][Oo][Gg])[[:space:]]+("([^"]*)"|([^[:space:]]+))'
-    if (( APACHE_AUTO_LOGS )) && [[ -d /etc/apache2/sites-enabled ]]; then dirs+=(/etc/apache2/sites-enabled); fi
-    for r in "${dirs[@]}"; do
-        [[ -d $r && ! -L $r ]] || { err "Apache vhost config directory unavailable or symlink: $(quote "$r")"; continue; }
-        if ! timeout "$SCAN_TIMEOUT" find -P "$r" -maxdepth 1 \( -type f -o -type l \) -name '*.conf' -print0 > "$WORK/vhosts"; then
-            err "Incomplete Apache vhost config discovery: $(quote "$r")"; continue
-        fi
-        while IFS= read -r -d '' p; do
-            cfg=$(readlink -f -- "$p") || { err "Unresolved Apache vhost config: $(quote "$p")"; continue; }
-            contains "$cfg" "${reviewed[@]}" && continue
-            reviewed+=("$cfg")
-            trusted "$cfg" || { err "Untrusted/unreadable Apache vhost config: $(quote "$p")"; continue; }
-            while IFS= read -r line || [[ -n $line ]]; do
-                [[ $line =~ $directive ]] || continue
-                declared=${BASH_REMATCH[3]:-${BASH_REMATCH[4]}}
-                case "$declared" in
-                    '${APACHE_LOG_DIR}'/*) declared="$APACHE_DEFAULT_LOG_DIR/${declared#*/}";;
-                esac
-                if [[ $declared == /* && $declared != *'$'* ]]; then
-                    contains "$declared" "${monitored[@]}" || warn "Apache vhost log not in current scan: $(quote "$declared") config=$(quote "$p")"
-                else
-                    # Piped log commands or variable expansions might contain
-                    # secrets; do not print their arguments.
-                    note "Apache vhost log directive requires manual coverage check (relative/piped/variable/syslog): $(quote "$p")"
-                fi
-            done < "$cfg"
-        done < "$WORK/vhosts"
-    done
+sub input {
+    open my $fh, '<', $_[0] or fail("Cannot read $_[0]: $!");
+    return $fh;
 }
 
-apache_logs() {
-    local p r n rc hit metrics
-    local -a dirs=("${APACHE_LOG_DIRS[@]}") logs=("${APACHE_LOGS[@]}") seen=() scanned=()
-    local pattern='(/\.env|/\.git/|/wp-admin/|/wp-login\.php|/vendor/phpunit/|/etc/passwd|%2e%2e|\.\./|%252e%252e|/cgi-bin/|/shell\.php|/cmd\.php|%00|/\.htaccess|/\.user\.ini)'
-    if (( APACHE_AUTO_LOGS )) && [[ -d /var/log/apache2 ]]; then dirs+=(/var/log/apache2); fi
-    for r in "${dirs[@]}"; do
-        [[ -d $r && ! -L $r ]] || { err "Apache log directory unavailable or symlink: $(quote "$r")"; continue; }
-        if ! timeout "$SCAN_TIMEOUT" find -P "$r" -xdev -type f \( -name '*.log' -o -name '*_log' -o -name '*access*' -o -name '*error*' \) ! -name '*.gz' ! -name '*.xz' ! -name '*.zst' ! -name '*.bz2' ! -name '*.[0-9]*' -print0 > "$WORK/apache-files"; then
-            err "Incomplete Apache log discovery: $(quote "$r")"; continue
-        fi
-        while IFS= read -r -d '' p; do logs+=("$p"); done < "$WORK/apache-files"
-    done
-    for p in "${logs[@]}"; do
-        contains "$p" "${seen[@]}" && continue
-        seen+=("$p")
-        [[ -f $p && ! -L $p ]] || { err "Apache log unavailable or symlink: $(quote "$p")"; continue; }
-        if ! timeout "$SCAN_TIMEOUT" tail -n "$LOG_TAIL_LINES" -- "$p" > "$WORK/apache-tail"; then err "Cannot read Apache log: $(quote "$p")"; continue; fi
-        n=$(grep -Eic -- "$pattern" "$WORK/apache-tail"); rc=$?
-        if (( rc > 1 )); then err "Apache pattern scan failed: $(quote "$p")"; elif (( n )); then warn "Apache: $n probe-pattern lines in $(quote "$p")"; fi
-        # Apache common/combined format only. Match on the request field
-        # and the response status immediately after its closing quote.
-        if ! metrics=$(awk -F '"' -v pat="$pattern" '
-            NF >= 3 && $1 ~ /\[[^]]+\][[:space:]]*$/ && $2 ~ /^[A-Z]+[[:space:]]/ {
-                x=$3; sub(/^[[:space:]]+/,"",x); split(x,a,/[[:space:]]+/)
-                if (a[1] ~ /^5[0-9][0-9]$/) failures++
-                if (a[1] ~ /^2[0-9][0-9]$/ && tolower($2) ~ pat) successes++
-            } END {print failures+0,successes+0}' "$WORK/apache-tail"); then err "Apache status scan failed: $(quote "$p")"; continue; fi
-        read -r n hit <<< "$metrics"
-        if (( hit )); then warn "Apache: $hit suspicious request(s) with 2xx status (not proof of exploitation): $(quote "$p")"; fi
-        if (( n >= APACHE_5XX_THRESHOLD )); then warn "Apache: $n HTTP 5xx responses in log tail: $(quote "$p")"; fi
-        scanned+=("$p")
-        note "Apache log checked: $(quote "$p")"
-    done
-    (( ${#seen[@]} )) || note "No Apache logs configured/discovered"
-    apache_vhost_coverage "${scanned[@]}"
-}
-application_logs() {
-    local p u n rc
-    local gitea_pattern='(authentication fail|invalid credentials|failed login|invalid token|unauthorized|permission denied|new administrator|admin.*(creat|delet|chang)|hook.*(error|fail))'
-    apache_logs
-    for p in "${GITEA_LOGS[@]}"; do log_matches "$p" Gitea "$gitea_pattern"; done
-    for u in "${GITEA_UNITS[@]}"; do
-        if ! journalctl -q --no-pager --since "$SSH_LOOKBACK_MIN minutes ago" -o cat -u "$u" > "$WORK/gitea"; then err "Cannot read $u journal"; continue; fi
-        n=$(grep -Eic -- "$gitea_pattern" "$WORK/gitea"); rc=$?
-        if (( rc > 1 )); then err "Cannot scan $u journal"; elif (( n )); then warn "$u: $n suspicious/authentication-related journal messages"; fi
-    done
-}
-webshells() {
-    local r p size rc skipped=0
-    local re='(eval|assert)[[:space:]]*\([[:space:]]*(base64_decode|gzinflate|gzuncompress|str_rot13)[[:space:]]*\(|(system|shell_exec|passthru|exec|popen|proc_open|eval|assert)[[:space:]]*\([[:space:]]*\$_(GET|POST|REQUEST|COOKIE)|\$_(GET|POST|REQUEST|COOKIE)[[:space:]]*\[[^]]+\][[:space:]]*\('
-    for r in "${WEB_ROOTS[@]}"; do
-        [[ -d $r && ! -L $r ]] || { err "Web root unavailable or symlink: $(quote "$r")"; continue; }
-        if ! walk "$r" "$WORK/webpaths"; then err "Incomplete web scan: $(quote "$r")"; continue; fi
-        while IFS= read -r -d '' p; do
-            [[ -f $p && ! -L $p ]] || continue
-            case "${p,,}" in *.php|*.php[0-9]|*.phtml|*.phar|*.inc|*.php.*|*.pht) ;; *) continue;; esac
-            size=$(stat -c %s -- "$p") || { err "Cannot stat web file: $(quote "$p")"; continue; }
-            if (( size > WEB_MAX_BYTES )); then skipped=$((skipped+1)); continue; fi
-            grep -Eaiq -- "$re" "$p"; rc=$?
-            case $rc in 0) warn "Possible PHP webshell pattern: $(quote "$p")";; 1) ;; *) err "Cannot scan web file: $(quote "$p")";; esac
-        done < "$WORK/webpaths"
-    done
-    (( skipped == 0 )) || note "PHP scan skipped $skipped files exceeding WEB_MAX_BYTES"
-    (( ${#WEB_ROOTS[@]} )) || note "No PHP web roots configured"
-}
-# Dedicated upload scan, independent of manifest/web-root exclusions.
-# A regular upload is never executed; only a bounded prefix is inspected.
-upload_scan() {
-    local type=$1 r p mode mtime ctime rc now
-    local -a EXCLUDE_PATHS=("${UPLOAD_EXCLUDE_PATHS[@]}")
-    if [[ $type == quick ]] && (( ! UPLOAD_QUICK )); then return 0; fi
-    for r in "${UPLOAD_ROOTS[@]}"; do
-        [[ -d $r && ! -L $r ]] || { err "Upload root unavailable or symlink: $(quote "$r")"; continue; }
-        if ! walk "$r" "$WORK/uploadpaths"; then err "Incomplete upload scan: $(quote "$r")"; continue; fi
-        now=$(date +%s)
-        while IFS= read -r -d '' p; do
-            if [[ -L $p ]]; then
-                warn "Symlink in upload tree: $(quote "$p")"
-                continue
-            fi
-            [[ -f $p ]] || continue
-            if ! read -r mode mtime ctime < <(stat -c '%a %Y %Z' -- "$p"); then err "Cannot stat upload: $(quote "$p")"; continue; fi
-            if [[ $type == quick ]] && (( now - mtime > UPLOAD_LOOKBACK_MIN * 60 && now - ctime > UPLOAD_LOOKBACK_MIN * 60 )); then continue; fi
-            case "${p,,}" in
-                *.php|*.php[0-9]*|*.php.*|*.phtml|*.phar|*.pht|*.cgi|*.pl|*.py|*.sh|*.jsp|*.aspx|*.asp|*.shtml|*.fcgi)
-                    warn "Script-like filename in upload tree: $(quote "$p")";;
-                */.htaccess|*/.user.ini|*/php.ini|*/web.config)
-                    warn "Server/runtime control file in upload tree: $(quote "$p")";;
-            esac
-            if (( 8#$mode & 0111 )); then warn "Executable permission in upload tree: $(quote "$p")"; fi
-            if ! timeout "$SCAN_TIMEOUT" head -c "$UPLOAD_SAMPLE_BYTES" -- "$p" > "$WORK/upload-prefix"; then err "Cannot inspect upload prefix: $(quote "$p")"; continue; fi
-            grep -Eaiq '<[?](php([[:space:]]|$)|=)' "$WORK/upload-prefix"; rc=$?
-            case $rc in
-                0) warn "PHP opening tag in upload content (any extension): $(quote "$p")";;
-                1) ;;
-                *) err "Upload content scan failed: $(quote "$p")";;
-            esac
-        done < "$WORK/uploadpaths"
-        note "Upload tree checked ($type): $(quote "$r")"
-    done
-    (( ${#UPLOAD_ROOTS[@]} )) || note "No upload roots configured"
-}
-# Immutable production code should not be writable by the web/PHP worker.
-# Evaluate ordinary Unix mode bits, not ACL or effective container privileges.
-web_code_permissions() {
-    local r p mode uid gid user ids id writable
-    local -a uids=() gids=() group_ids=()
-    (( ${#WEB_CODE_ROOTS[@]} )) || return 0
-    for user in "${WEB_SERVICE_USERS[@]}"; do
-        if ! id=$(id -u -- "$user") || ! ids=$(id -G -- "$user"); then err "Unknown web service account: $(quote "$user")"; continue; fi
-        uids+=("$id")
-        read -r -a group_ids <<< "$ids"
-        gids+=("${group_ids[@]}")
-    done
-    for r in "${WEB_CODE_ROOTS[@]}"; do
-        [[ -d $r && ! -L $r ]] || { err "Immutable code root unavailable or symlink: $(quote "$r")"; continue; }
-        if ! walk "$r" "$WORK/codepaths"; then err "Incomplete code permissions scan: $(quote "$r")"; continue; fi
-        while IFS= read -r -d '' p; do
-            [[ ! -L $p && ( -f $p || -d $p ) ]] || continue
-            if ! read -r mode uid gid < <(stat -c '%a %u %g' -- "$p"); then err "Cannot inspect code permissions: $(quote "$p")"; continue; fi
-            writable=0
-            if (( 8#$mode & 0002 )); then writable=1
-            elif (( 8#$mode & 0200 )) && contains "$uid" "${uids[@]}"; then writable=1
-            elif (( 8#$mode & 0020 )) && contains "$gid" "${gids[@]}"; then writable=1
-            fi
-            (( ! writable )) || warn "Immutable code writable by web account or everyone: $(quote "$p")"
-        done < "$WORK/codepaths"
-    done
+sub contents {
+    my $fh = input($_[0]);
+    local $/;
+    my $data = <$fh>;
+    fail("Cannot read $_[0]") if $fh->error;
+    return $data // '';
 }
 
-package_check() {
-    (( CHECK_DPKG )) || return 0
-    local rc
-    timeout "$SCAN_TIMEOUT" dpkg -V > "$WORK/dpkg" 2> "$WORK/dpkg.err"; rc=$?
-    if (( rc != 0 )); then err "dpkg -V failed (exit $rc)"; fi
-    [[ ! -s $WORK/dpkg.err ]] || err "dpkg -V emitted diagnostics; inspect manually"
-    if [[ -s $WORK/dpkg ]]; then warn "dpkg -V reported changed/missing package files (including legitimate configuration changes)"; sed -n l "$WORK/dpkg"; fi
+sub write_file {
+    my ($path, $data, $mode) = @_;
+    open my $fh, $mode // '>', $path or fail("Cannot open $path: $!");
+    print $fh $data or fail("Cannot write $path: $!");
+    close $fh or fail("Cannot close $path: $!");
 }
 
-# Report pending APT actions using the existing local package indexes. The scan
-# never refreshes indexes or installs packages; stale indexes are called out so
-# an empty result cannot be mistaken for current security status.
-package_update_check() {
-    (( CHECK_UPDATES )) || return 0
-    local newest now age rc total security regular removals shown action_total
-    command -v apt-get >/dev/null 2>&1 || { err "Package update check enabled but apt-get is not installed"; return; }
-    if [[ ! -d /var/lib/apt/lists ]]; then
-        err "APT package indexes are unavailable"
-        return
-    fi
-    newest=$(find -P /var/lib/apt/lists -maxdepth 1 -type f -printf '%T@\n' 2>/dev/null | sort -nr | head -n 1)
-    if [[ -z $newest ]]; then
-        err "APT package indexes are empty; run apt update through normal maintenance"
-    else
-        newest=${newest%%.*}; now=$(date +%s); age=$(( (now - newest) / 3600 )); (( age < 0 )) && age=0
-        if (( age > APT_MAX_INDEX_AGE_HOURS )); then
-            warn "APT package indexes are approximately $age hours old (limit $APT_MAX_INDEX_AGE_HOURS); update results may be stale"
-        else
-            note "APT package indexes are approximately $age hours old"
-        fi
-    fi
-    timeout "$SCAN_TIMEOUT" apt-get -s -o Debug::NoLocking=1 dist-upgrade > "$WORK/apt-upgrade" 2> "$WORK/apt-upgrade.err"; rc=$?
-    if (( rc != 0 )); then
-        err "APT upgrade simulation failed (exit $rc)"
-        [[ ! -s $WORK/apt-upgrade.err ]] || sed -n "1,${UPDATE_MAX_LINES}{l}" "$WORK/apt-upgrade.err"
-        return
-    fi
-    grep -E '^Inst ' "$WORK/apt-upgrade" > "$WORK/apt-installs" || true
-    grep -E '^(Inst|Remv) ' "$WORK/apt-upgrade" > "$WORK/apt-actions" || true
-    total=$(wc -l < "$WORK/apt-installs")
-    security=$(grep -Eic '(security|Debian-Security|UbuntuESM)' "$WORK/apt-installs" || true)
-    regular=$(( total - security ))
-    removals=$(grep -Ec '^Remv ' "$WORK/apt-upgrade" || true)
-    if (( security )); then warn "$security pending package action(s) appear to come from a security/ESM repository"; fi
-    if (( regular )); then warn "$regular other pending package upgrade action(s)"; fi
-    if (( removals )); then warn "$removals package removal action(s) proposed by dist-upgrade simulation; review manually"; fi
-    if (( total == 0 && removals == 0 )); then
-        note "APT simulation reports no pending package upgrade actions"
-    else
-        sed -n "1,${UPDATE_MAX_LINES}{l}" "$WORK/apt-actions"
-        action_total=$(wc -l < "$WORK/apt-actions")
-        shown=$(sed -n "1,${UPDATE_MAX_LINES}p" "$WORK/apt-actions" | wc -l)
-        (( shown >= action_total )) || note "APT action report truncated at UPDATE_MAX_LINES=$UPDATE_MAX_LINES"
-    fi
-    if [[ -e /var/run/reboot-required ]]; then
-        warn "System reboot is required to complete installed updates"
-        if [[ -f /var/run/reboot-required.pkgs ]]; then
-            sed -n "1,${UPDATE_MAX_LINES}{l}" /var/run/reboot-required.pkgs
-        fi
-    else
-        note "No /var/run/reboot-required marker present"
-    fi
+sub file_hash {
+    sysopen my $fh, $_[0], O_RDONLY | O_NOFOLLOW | O_NONBLOCK or return;
+    return unless -f $fh;
+    return eval { Digest::SHA->new(256)->addfile($fh)->hexdigest };
 }
 
-# Distribution-aware package vulnerability status. Do not compare upstream
-# versions ourselves: Debian and Ubuntu commonly backport security fixes while
-# retaining an older-looking upstream version. Both backends are report-only.
-os_release_value() {
-    local key=$1 value
-    value=$(sed -n "s/^${key}=//p" /etc/os-release | head -n 1) || return 1
-    value=${value#\"}; value=${value%\"}
-    value=${value#\'}; value=${value%\'}
-    printf '%s\n' "$value"
+# List-form execution only. Keep command output on disk for large inventories.
+sub run {
+    my ($dest, @cmd) = @_;
+    my $pid = fork // fail("Cannot fork: $!");
+    if (!$pid) {
+        open STDOUT, '>', $dest or _exit(126);
+        open STDERR, '>', "$dest.err" or _exit(126);
+        exec { $cmd[0] } @cmd or _exit(127);
+    }
+    waitpid($pid, 0) == $pid or fail("Cannot wait for $cmd[0]");
+    return $? & 127 ? 128 + ($? & 127) : $? >> 8;
 }
 
-vulnerability_check() {
-    (( CHECK_CVE )) || return 0
-    local os_id= codename= backend=$CVE_BACKEND rc count shown
-    if [[ -r /etc/os-release ]]; then
-        os_id=$(os_release_value ID)
-        codename=$(os_release_value VERSION_CODENAME)
-    fi
-    if [[ $backend == auto ]]; then
-        if [[ $os_id == debian ]]; then
-            backend=debsecan
-        elif [[ $os_id == ubuntu ]]; then
-            backend=ubuntu-pro
-        else
-            err "No automatic CVE backend for derivative/unsupported OS id=$(quote "${os_id:-unknown}"); do not assume Debian/Ubuntu package status applies"
-            return
-        fi
-    fi
-
-    case $backend in
-        debsecan)
-            command -v debsecan >/dev/null 2>&1 || { err "CVE check enabled but debsecan is not installed"; return; }
-            [[ -n $codename ]] || { err "Cannot determine Debian VERSION_CODENAME for debsecan"; return; }
-            timeout "$CVE_TIMEOUT" debsecan --suite "$codename" --format summary > "$WORK/cve-report" 2> "$WORK/cve-error"; rc=$?
-            if (( rc != 0 )); then
-                err "debsecan failed (exit $rc); vulnerability data may be unavailable or stale"
-                [[ ! -s $WORK/cve-error ]] || sed -n "1,${CVE_MAX_LINES}{l}" "$WORK/cve-error"
-                return
-            fi
-            count=$(grep -Ec 'CVE-[0-9]{4}-[0-9]+' "$WORK/cve-report" || true)
-            if (( count )); then
-                warn "debsecan reports $count installed-package vulnerability entries; review urgency and fix availability"
-                sed -n "1,${CVE_MAX_LINES}{l}" "$WORK/cve-report"
-                shown=$(sed -n "1,${CVE_MAX_LINES}p" "$WORK/cve-report" | wc -l)
-                (( shown >= count )) || note "CVE report truncated at CVE_MAX_LINES=$CVE_MAX_LINES"
-            else
-                note "debsecan reports no known installed-package vulnerabilities for suite $codename"
-            fi;;
-        ubuntu-pro)
-            command -v pro >/dev/null 2>&1 || { err "CVE check enabled but Ubuntu Pro Client (pro) is not installed"; return; }
-            timeout "$CVE_TIMEOUT" pro security-status --format text > "$WORK/cve-report" 2> "$WORK/cve-error"; rc=$?
-            if (( rc != 0 )); then
-                err "pro security-status failed (exit $rc); security metadata may be unavailable or stale"
-                [[ ! -s $WORK/cve-error ]] || sed -n "1,${CVE_MAX_LINES}{l}" "$WORK/cve-error"
-                return
-            fi
-            # Canonical output varies by client version. Flag non-zero security
-            # update counts and always retain a bounded, escaped coverage report.
-            if grep -Eiq '(^|[^0-9])[1-9][0-9]*.*security updates?' "$WORK/cve-report"; then
-                warn "Ubuntu security status reports security updates requiring review"
-            else
-                note "Ubuntu security status returned no non-zero security-update count"
-            fi
-            sed -n "1,${CVE_MAX_LINES}{l}" "$WORK/cve-report";;
-    esac
-    note "CVE scope covers distribution packages only; review containers, vendored code and application dependencies separately"
+sub capture {
+    my @cmd = @_;
+    open my $fh, '-|', @cmd or fail("Cannot start $cmd[0]");
+    local $/;
+    my $data = <$fh>;
+    close $fh or return undef;
+    return $data // '';
 }
 
-# ---------------------------------------------------------------------------
-# Check orchestration, reporting and command-line interface
-# ---------------------------------------------------------------------------
+# Keep paths on one line in reports and tab-separated manifests.
+sub quoted {
+    my ($value) = @_;
+    return "''" unless length $value;
+    if ($value =~ /[^ -~]/) {
+        my %escape = ("\n" => 'n', "\r" => 'r', "\t" => 't', "\a" => 'a',
+                      "\b" => 'b', "\f" => 'f', "\x0b" => 'v', "\e" => 'E');
+        $value =~ s/(['\\])/\\$1/g;
+        $value =~ s/([^ -~])/'\\' . ($escape{$1} \/\/ sprintf('%03o', ord $1))/ge;
+        return "\$'$value'";
+    }
+    $value =~ s{([^a-zA-Z0-9_./:@%+=-])}{\\$1}g;
+    return $value;
+}
 
-run_check() {
-    local type=$1 name
-    note "security-check $VERSION host=$(hostname) mode=$type UTC=$(date -u +%FT%TZ)"
-    snapshot "$WORK/current" "$type" || err "Current snapshot failed"
-    if ! get_baseline; then err "Approved baseline invalid or altered; no comparison possible"
-    elif [[ -z $BASELINE ]]; then err "No approved baseline; heuristic checks only"
-    else
-        if ! cmp -s "$BASELINE/config.sha256" "$WORK/current/config.sha256"; then warn "Configuration differs from approved baseline; review scope"; fi
-        for name in quick.tsv ports.tsv accounts.tsv; do compare "$BASELINE/$name" "$WORK/current/$name" "$name"; done
-        if [[ $type == full ]]; then for name in full.tsv privileged.tsv; do compare "$BASELINE/$name" "$WORK/current/$name" "$name"; done; fi
-    fi
-    accounts
-    processes
-    if [[ $type == full ]]; then SSH_LOOKBACK_MIN=$FULL_LOOKBACK_MIN; fi
-    ssh_logs
-    outbound
-    application_logs
-    upload_scan "$type"
-    if [[ $type == full ]]; then webshells; web_code_permissions; package_check; package_update_check; vulnerability_check; fi
-    say "SUMMARY warnings=$WARN errors=$ERROR"
-    if (( ERROR )); then return 2; elif (( WARN )); then return 1; else return 0; fi
+sub defaults {
+    return (
+        QUICK_PATHS => [qw(
+            /etc/passwd /etc/group /etc/shadow /etc/gshadow /etc/sudoers /etc/sudoers.d /etc/ssh
+            /etc/pam.d /etc/ld.so.preload /etc/ld.so.conf.d /etc/crontab /etc/cron.d
+            /etc/cron.hourly /etc/cron.daily /etc/cron.weekly /etc/cron.monthly /var/spool/cron
+            /var/spool/at /etc/systemd/system /etc/systemd/user /run/systemd/system
+            /etc/systemd/system-generators /etc/init.d /etc/rc.local /root/.ssh /etc/anacrontab
+            /etc/profile /etc/profile.d /etc/bash.bashrc /etc/apt/apt.conf.d /etc/udev/rules.d
+            /etc/systemd/user-generators
+        )],
+        FULL_PATHS => [qw(
+            /etc /usr/local/bin /usr/local/sbin /usr/local/lib /usr/lib/systemd/system
+            /usr/lib/systemd/system-generators /boot
+        )],
+        APP_PATHS => [],
+        QUICK_APP_PATHS => [],
+        WEB_CONFIG_PATHS => [qw(/etc/apache2 /etc/php)],
+        WEB_CODE_ROOTS => [],
+        WEB_SERVICE_USERS => [qw(www-data)],
+        UPLOAD_ROOTS => [],
+        UPLOAD_EXCLUDE_PATHS => [],
+        UPLOAD_QUICK => 1,
+        UPLOAD_LOOKBACK_MIN => 30,
+        UPLOAD_SAMPLE_BYTES => 65536,
+        SUID_ROOTS => [qw(/)],
+        WEB_ROOTS => [],
+        EXCLUDE_PATHS => [],
+        ALLOWED_UID0 => [qw(root)],
+        ALLOWED_SSH_IPS => [],
+        ALLOWED_REMOTE_IPS => [],
+        APACHE_LOGS => [],
+        APACHE_LOG_DIRS => [],
+        APACHE_VHOST_DIRS => [],
+        APACHE_DEFAULT_LOG_DIR => '/var/log/apache2',
+        APACHE_AUTO_LOGS => 1,
+        APACHE_5XX_THRESHOLD => 50,
+        GITEA_LOGS => [],
+        GITEA_UNITS => [qw(gitea.service)],
+        SSH_UNITS => [qw(ssh.service sshd.service)],
+        SSH_LOOKBACK_MIN => 20,
+        FULL_LOOKBACK_MIN => 1500,
+        SSH_FAIL_THRESHOLD => 20,
+        LOG_TAIL_LINES => 2000,
+        WEB_MAX_BYTES => 2097152,
+        SCAN_TIMEOUT => 1800,
+        MAIL_TO => '',
+        MAIL_REPEAT => 0,
+        CHECK_DPKG => 1,
+        CHECK_UPDATES => 1,
+        APT_MAX_INDEX_AGE_HOURS => 48,
+        UPDATE_MAX_LINES => 200,
+        CHECK_CVE => 0,
+        CVE_BACKEND => 'auto',
+        CVE_TIMEOUT => 300,
+        CVE_MAX_LINES => 500,
+        CHECK_TEMP => 1,
+        CHECK_OUTBOUND => 0,
+        OUTBOUND_MODE => 'all',
+    );
 }
-notify_mail() {
-    local status=$1 type=$2 digest previous= file="$STATE/last-alert-$type"
-    [[ -n $MAIL_TO ]] || return 0
-    if (( status == 0 )); then printf 'clear\n' > "$file"; return; fi
-    # Mail contains only hostname/status; details remain local root-only.
-    digest=$(grep -E '^(WARN|ERROR|SUMMARY) |^[+-][^+-]' "$REPORT" | sha256sum) || return 1
-    [[ ! -f $file ]] || read -r previous < "$file"
-    [[ $MAIL_REPEAT == 1 || $digest != "$previous" ]] || return 0
-    [[ -x /usr/sbin/sendmail ]] || { say "ERROR sendmail not installed" >&2; return 1; }
-    if ! printf 'To: %s\nSubject: security-check %s %s status=%s\nContent-Type: text/plain; charset=UTF-8\n\nReview root-only report on host %s: %s\n' "$MAIL_TO" "$(hostname)" "$type" "$status" "$(hostname)" "$LOG/audit.log" | /usr/sbin/sendmail -t -oi; then return 1; fi
-    printf '%s\n' "$digest" > "$file"
+
+# Parse bytes once so the recorded digest covers exactly the settings used.
+# Quoted values support escaped quotes, backslashes and arbitrary path bytes.
+sub parse_ini {
+    my ($data) = @_;
+    my %values = defaults();
+    my (%seen, $section, $number);
+    for my $line (split /\n/, $data) {
+        ++$number;
+        my $where = "Configuration line $number";
+        $line =~ s/\r\z//;
+        fail("$where: invalid character") if $line =~ /[\0\r]/;
+        next if $line =~ /^\s*(?:[#;]|$)/;
+        if (!$section && $line =~ /^\s*\[security-check\]\s*$/) {
+            $section = 1;
+            next;
+        }
+        fail("$where: expected [security-check]") unless $section;
+        my ($key, $op, $value) = $line =~ /^\s*([A-Z][A-Z0-9_]*)\s*(\+?=)\s*(.*?)\s*$/;
+        fail("$where: expected KEY = value") unless defined $key;
+        fail("$where: unknown setting $key") unless exists $values{$key};
+        if ($value =~ /^"/) {
+            fail("$where: invalid quoted value for $key")
+                unless $value =~ /^"((?:[^"\\]|\\(?:["\\]|x[0-9a-fA-F]{2}))*)"$/;
+            $value = $1;
+            $value =~ s/\\(?:x([0-9a-fA-F]{2})|(["\\]))/defined $1 ? chr(hex $1) : $2/ge;
+            fail("$where: NUL in $key") if $value =~ /\0/;
+        }
+        if (ref $values{$key}) {
+            fail("$where: mixed = and += for $key") if $seen{$key} && $seen{$key} ne $op;
+            $values{$key} = [] if !$seen{$key} && $op eq '=';
+            if (length $value) {
+                push @{$values{$key}}, $value;
+            } elsif ($seen{$key} || $op eq '+=') {
+                fail("$where: unexpected empty entry for $key");
+            }
+        } else {
+            fail("$where: $key requires a single value") if $seen{$key} || $op ne '=';
+            $values{$key} = $value;
+        }
+        $seen{$key} = $op;
+    }
+    fail('Missing [security-check] section') unless $section;
+    return %values;
 }
-usage() {
-    cat <<'HELP'
+
+sub load_config {
+    my ($file) = @_;
+    fail('Expected a regular configuration file') unless -f $file && !-l $file;
+    my $data = contents($file);
+    $config_hash = sha256_hex($data);
+    %cfg = parse_ini($data);
+    for (qw(SSH_LOOKBACK_MIN FULL_LOOKBACK_MIN SSH_FAIL_THRESHOLD LOG_TAIL_LINES WEB_MAX_BYTES
+            SCAN_TIMEOUT UPLOAD_LOOKBACK_MIN UPLOAD_SAMPLE_BYTES APACHE_5XX_THRESHOLD
+            APT_MAX_INDEX_AGE_HOURS UPDATE_MAX_LINES CVE_TIMEOUT CVE_MAX_LINES)) {
+        fail("Invalid numeric setting: $_") unless $cfg{$_} =~ /\A[1-9][0-9]{0,8}\z/;
+    }
+    for (qw(MAIL_REPEAT CHECK_DPKG CHECK_UPDATES CHECK_CVE CHECK_TEMP CHECK_OUTBOUND APACHE_AUTO_LOGS UPLOAD_QUICK)) {
+        fail("Invalid switch: $_") unless $cfg{$_} =~ /\A[01]\z/;
+    }
+    fail('Invalid OUTBOUND_MODE') unless $cfg{OUTBOUND_MODE} =~ /\A(all|likely-outbound)\z/;
+    fail('Invalid CVE_BACKEND') unless $cfg{CVE_BACKEND} =~ /\A(auto|debsecan|ubuntu-pro)\z/;
+    for (list(qw(QUICK_PATHS FULL_PATHS APP_PATHS WEB_ROOTS APACHE_LOGS GITEA_LOGS QUICK_APP_PATHS
+                 WEB_CONFIG_PATHS WEB_CODE_ROOTS UPLOAD_ROOTS APACHE_LOG_DIRS APACHE_VHOST_DIRS)),
+         $cfg{APACHE_DEFAULT_LOG_DIR}) {
+        fail("Path must be absolute and not /: $_") unless m{\A/.}s;
+    }
+    for (list('SUID_ROOTS')) { fail("Invalid SUID root: $_") unless m{\A/} }
+    fail('MAIL_TO must be one email address') unless $cfg{MAIL_TO} =~ /\A(?:[\w.%+-]+@[a-zA-Z0-9.-]+)?\z/a;
+}
+
+sub read_config {
+    fail("Missing or insecure configuration: $CONFIG") unless trusted($CONFIG);
+    load_config($CONFIG);
+}
+
+sub traverse {
+    my ($root, $label, $callback, @filters) = @_;
+    my $out = "$work/paths";
+    return error("Incomplete $label: " . quoted($root))
+        if run($out, 'timeout', $cfg{SCAN_TIMEOUT}, 'find', '-P', $root, '-xdev', @filters, '-print0');
+    my $fh = input($out);
+    while (1) {
+        my $path = do { local $/ = "\0"; <$fh> };
+        last unless defined $path;
+        chop $path;
+        $callback->($path);
+    }
+    fail('Cannot read inventory') if $fh->error;
+}
+
+sub exclusions {
+    my @args;
+    for (list($_[0] // 'EXCLUDE_PATHS')) {
+        push @args, '-path', $_, '-prune', '-o';
+    }
+    return @args;
+}
+
+sub record {
+    my ($path) = @_;
+    my $format = '%F|%a|%u|%g|%s|%y|%z|%i';
+    my $before = capture('stat', '-c', $format, '--', $path) // return;
+    my $meta = join '|', (split /\|/, $before)[0..3];
+    my $hash = '-';
+    if (-l $path) {
+        my $target = readlink($path) // return;
+        $hash = sha256_hex("$target\0");
+    } elsif (-f $path) {
+        $hash = file_hash($path) // return;
+        return unless (capture('stat', '-c', $format, '--', $path) // '') eq $before;
+    }
+    return quoted($path) . "\t$meta\t$hash\n";
+}
+
+sub inventory {
+    my ($out, $build) = @_;
+    open my $fh, '>', "$work/raw" or fail('Cannot create inventory');
+    $build->(sub { print $fh @_ or fail('Cannot write inventory') });
+    close $fh or fail('Cannot close inventory');
+    fail('Cannot sort inventory') if run("$work/sorted", 'sort', '-u', "$work/raw");
+    rename "$work/sorted", $out or fail("Cannot save $out");
+}
+
+sub manifest {
+    my ($out, @roots) = @_;
+    inventory($out, sub {
+        my ($emit) = @_;
+        for my $root (@roots) {
+            if (!-e $root && !-l $root) {
+                $emit->(quoted($root) . "\tMISSING\t-\n");
+                next;
+            }
+            traverse($root, 'traversal', sub {
+                my $line = record($_[0]) // return error('Cannot record: ' . quoted($_[0]));
+                $emit->($line);
+            }, exclusions());
+        }
+    });
+}
+
+sub home_paths {
+    my @paths;
+    my $fh = input('/etc/passwd');
+    while (<$fh>) {
+        chomp;
+        my ($home, $shell) = (split /:/, $_, -1)[5,6];
+        next unless $home =~ m{^/.};
+        push @paths, map { "$home/$_" } qw(.ssh/authorized_keys .ssh/authorized_keys2 .ssh/rc .config/systemd/user);
+        push @paths, map { "$home/$_" } qw(.profile .bashrc .bash_profile .zshrc .config/autostart)
+            if $shell =~ m{/(bash|sh|dash|zsh|fish|ksh)$};
+    }
+    return @paths;
+}
+
+sub sockets { run("$work/ss", 'ss', @_) }
+
+sub snapshot {
+    my ($dest, $type) = @_;
+    mkdir $dest or fail('Cannot create snapshot');
+    manifest("$dest/quick.tsv", list('QUICK_PATHS'), home_paths(), list(qw(WEB_CONFIG_PATHS QUICK_APP_PATHS)));
+    if (sockets('-H', '-lntu')) { error('ss listening sockets failed') }
+    else {
+        inventory("$dest/ports.tsv", sub {
+            my ($emit) = @_;
+            my $fh = input("$work/ss");
+            while (<$fh>) {
+                my @row = split;
+                $emit->("$row[0]\t$row[4]\n");
+            }
+        });
+    }
+    inventory("$dest/accounts.tsv", sub {
+        my ($emit) = @_;
+        for my $file (qw(passwd group)) {
+            my $fh = input("/etc/$file");
+            while (<$fh>) {
+                chomp;
+                my @row = split /:/, $_, -1;
+                my @fields = $file eq 'passwd' ? ('USER', @row[0,2,3,5,6]) : ('GROUP', @row[0,2,3]);
+                $emit->(join("\t", @fields) . "\n");
+            }
+            fail('Account inventory failed') if $fh->error;
+        }
+    });
+    if ($type eq 'full') {
+        manifest("$dest/full.tsv", list(qw(FULL_PATHS APP_PATHS WEB_ROOTS WEB_CODE_ROOTS)));
+        inventory("$dest/privileged.tsv", sub {
+            my ($emit) = @_;
+            for my $root (list('SUID_ROOTS')) {
+                unless (-d $root && !-l $root) { error('Invalid SUID scan root: ' . quoted($root)); next }
+                traverse($root, 'SUID/SGID search', sub {
+                    my @s = lstat $_[0] or return error('Cannot stat privileged file: ' . quoted($_[0]));
+                    $emit->(sprintf("%s\t%o|%d|%d\n", quoted($_[0]), $s[2] & 07777, @s[4,5]));
+                }, qw(-type f -perm /6000));
+            }
+        });
+    }
+    write_file("$dest/host", "$host\n");
+    write_file("$dest/config.sha256", "$config_hash  -\n");
+    error('Configuration changed during scan') unless (file_hash($CONFIG) // '') eq $config_hash;
+}
+
+sub digest {
+    my ($dir) = @_;
+    my $data = '';
+    for my $name ('host', 'config.sha256', @full) {
+        my $hash = file_hash("$dir/$name") // fail('Invalid candidate');
+        $data .= "$hash  $name\n";
+    }
+    return sha256_hex($data);
+}
+
+sub baseline {
+    my $pointer = "$STATE/current";
+    return undef unless -e $pointer || -l $pointer;
+    fail('Invalid baseline') unless -f $pointer && !-l $pointer;
+    my ($id, $approved, @extra) = split ' ', contents($pointer);
+    fail('Invalid baseline') unless defined $approved && !@extra && $id =~ $valid_id && $approved =~ $valid_hash;
+    my $dir = "$STATE/candidates/$id";
+    fail('Invalid baseline') unless private_dir($dir) && digest($dir) eq $approved && contents("$dir/host") eq "$host\n";
+    return $dir;
+}
+
+sub compare {
+    my ($old, $new, $name) = @_;
+    my $rc = run("$work/diff", 'diff', '-u', '--label', "approved/$name", '--label', "current/$name",
+                 "$old/$name", "$new/$name");
+    if (!$rc) { note("$name unchanged") }
+    elsif ($rc == 1) {
+        finding("$name differs (added +, removed -)");
+        print contents("$work/diff");
+    } else { error("Comparison failed: $name") }
+}
+
+sub accounts {
+    my $fh = input('/etc/passwd');
+    while (<$fh>) {
+        my ($user, $uid) = (split /:/)[0,2];
+        finding('Unexpected UID 0 account: ' . quoted($user)) if $uid == 0 && !allowed('ALLOWED_UID0', $user);
+    }
+    finding('/etc/ld.so.preload exists; review legitimate preload configuration') if -e '/etc/ld.so.preload';
+}
+
+sub processes {
+    for my $path (glob '/proc/[0-9]*/exe') {
+        my $exe = readlink($path) // next;
+        $path =~ s{^/proc/}{};
+        if ($exe =~ m{^/(?:tmp|var/tmp|dev/shm)/|^/?memfd:}) {
+            finding("Process $path: unusual executable " . quoted($exe));
+        } elsif ($exe =~ / \(deleted\)\z/) {
+            finding("Process $path: deleted executable " . quoted($exe) . ' (also possible after updates)');
+        }
+    }
+    return unless $cfg{CHECK_TEMP};
+    for my $root (qw(/tmp /var/tmp /dev/shm)) {
+        next unless -d $root;
+        my @skip = map { ('!', '-path', $_) } list('EXCLUDE_PATHS');
+        traverse($root, 'temporary-file scan', sub {
+            finding('Executable in temporary location: ' . quoted($_[0]));
+        }, qw(-type f -perm /111), @skip);
+    }
+}
+
+sub journal {
+    my @units = map { ('-u', $_) } @_;
+    return run("$work/journal", 'journalctl', '--since', "$cfg{SSH_LOOKBACK_MIN} minutes ago",
+               '--no-pager', '-q', '-o', 'cat', @units);
+}
+
+sub ssh_logs {
+    return note('SSH journal scan disabled') unless list('SSH_UNITS');
+    return error('Cannot read SSH journal') if journal(list('SSH_UNITS'));
+    note('No SSH journal entries in lookback; verify logging if unexpected') unless -s "$work/journal";
+    my $fh = input("$work/journal");
+    my $count = 0;
+    while (<$fh>) { ++$count if /Failed password|Invalid user|authentication failure|Failed publickey/i }
+    note("SSH failure-related messages in last $cfg{SSH_LOOKBACK_MIN} minutes: $count");
+    finding("SSH failure-message threshold reached: $count") if $count >= $cfg{SSH_FAIL_THRESHOLD};
+    seek $fh, 0, 0 or fail('Cannot rewind journal');
+    while (<$fh>) {
+        next unless /Accepted\s+\S+\s+for\s+(\S+)\s+from\s+(\S+)/;
+        my ($user, $ip) = ($1, $2);
+        my $msg = 'SSH accepted login: user=' . quoted($user) . ' ip=' . quoted($ip);
+        if ($user eq 'root' || (list('ALLOWED_SSH_IPS') && !allowed('ALLOWED_SSH_IPS', $ip))) {
+            finding($msg);
+        } else { note($msg) }
+    }
+}
+
+sub outbound {
+    return unless $cfg{CHECK_OUTBOUND};
+    my $mode = $cfg{OUTBOUND_MODE};
+    my %listeners;
+    if ($mode eq 'likely-outbound') {
+        return error('No listening inventory for outbound classification') unless -f "$work/current/ports.tsv";
+        my $fh = input("$work/current/ports.tsv");
+        while (<$fh>) { $listeners{$1} = 1 if /^tcp\t.*:(\d+)$/ }
+    }
+    return error('Established TCP inventory failed') if sockets(qw(-H -ntp state established));
+    my $fh = input("$work/ss");
+    while (<$fh>) {
+        chomp;
+        next unless length;
+        s/^ESTAB\s+//;
+        my ($local, $peer, $proc) = (split ' ', $_, 5)[2..4];
+        unless (defined $peer && $peer =~ /:\d+$/ && $local =~ /:(\d+)$/) {
+            error('Unrecognized established TCP socket output');
+            next;
+        }
+        next if $listeners{$1};
+        my $ip = $peer;
+        $ip =~ s/:\d+$//;
+        $ip =~ s/^\[|\]$//g;
+        next if $ip =~ /^(?:(?:::ffff:)?127\.|::1$)/ || allowed('ALLOWED_REMOTE_IPS', $ip);
+        finding("Established TCP peer outside allowlist ($mode; direction heuristic): " .
+            quoted($peer) . ' local=' . quoted($local) . ' process=' . quoted($proc // 'unknown'));
+    }
+}
+
+sub apache_files {
+    my ($vhosts) = @_;
+    my @dirs = list($vhosts ? 'APACHE_VHOST_DIRS' : 'APACHE_LOG_DIRS');
+    my $auto = $vhosts ? '/etc/apache2/sites-enabled' : '/var/log/apache2';
+    push @dirs, $auto if $cfg{APACHE_AUTO_LOGS} && -d $auto;
+    my @files;
+    for my $root (@dirs) {
+        unless (-d $root && !-l $root) {
+            error('Apache directory unavailable or symlink: ' . quoted($root));
+            next;
+        }
+        my @filters = $vhosts ? ('-maxdepth', 1, '(', '-type', 'f', '-o', '-type', 'l', ')', '-name', '*.conf')
+                              : ('-type', 'f');
+        traverse($root, 'Apache discovery', sub {
+            my ($name) = $_[0] =~ m{([^/]+)\z};
+            push @files, $_[0] if $vhosts || ($name =~ /\.log\z|_log\z|access|error/ &&
+                                              $name !~ /\.(gz|xz|zst|bz2)\z|\.[0-9]/);
+        }, @filters);
+    }
+    return @files;
+}
+
+sub apache_logs {
+    my (%seen, %scanned, %reviewed);
+    my $probe = qr{/\.env|/\.git/|/wp-admin/|/wp-login\.php|/vendor/phpunit/|/etc/passwd|%2e%2e|\.\./|%252e%252e|/cgi-bin/|/shell\.php|/cmd\.php|%00|/\.htaccess|/\.user\.ini}i;
+    for my $path (list('APACHE_LOGS'), apache_files(0)) {
+        next if $seen{$path}++;
+        my $label = quoted($path);
+        unless (-f $path && !-l $path) { error("Apache log unavailable or symlink: $label"); next }
+        if (run("$work/tail", 'timeout', $cfg{SCAN_TIMEOUT}, 'tail', '-n', $cfg{LOG_TAIL_LINES}, '--', $path)) {
+            error("Cannot read Apache log: $label");
+            next;
+        }
+        my $fh = input("$work/tail");
+        my ($matches, $success, $failed) = (0, 0, 0);
+        while (<$fh>) {
+            ++$matches if /$probe/;
+            next unless /^[^"]*\[[^\]]+\]\s*"([A-Z]+\s[^"]*)"\s*([25])\d\d(?:\s|$)/;
+            my ($request, $status) = ($1, $2);
+            ++$failed if $status == 5;
+            ++$success if $status == 2 && $request =~ /$probe/;
+        }
+        finding("Apache: $matches probe-pattern lines in $label") if $matches;
+        finding("Apache: $success suspicious request(s) with 2xx status (not proof of exploitation): $label") if $success;
+        finding("Apache: $failed HTTP 5xx responses in log tail: $label") if $failed >= $cfg{APACHE_5XX_THRESHOLD};
+        $scanned{$path} = 1;
+        note("Apache log checked: $label");
+    }
+    note('No Apache logs configured/discovered') unless %seen;
+    for my $path (apache_files(1)) {
+        my $file = abs_path($path);
+        unless (defined $file && trusted($file)) {
+            error('Untrusted/unreadable Apache vhost config: ' . quoted($path));
+            next;
+        }
+        next if $reviewed{$file}++;
+        my $fh = input($file);
+        while (<$fh>) {
+            next unless /^\s*(?:CustomLog|ErrorLog|TransferLog)\s+(?:"([^"]*)"|(\S+))/i;
+            my $log = $1 // $2;
+            $log =~ s{^\$\{APACHE_LOG_DIR\}/}{$cfg{APACHE_DEFAULT_LOG_DIR}/};
+            if ($log =~ m{^/} && $log !~ /\$/) {
+                finding('Apache vhost log not in current scan: ' . quoted($log) . ' config=' . quoted($path))
+                    unless $scanned{$log};
+            } else {
+                note('Apache vhost log directive requires manual coverage check (relative/piped/variable/syslog): ' . quoted($path));
+            }
+        }
+    }
+}
+
+sub gitea_count {
+    my $fh = input($_[0]);
+    my $count = 0;
+    while (<$fh>) {
+        ++$count if /authentication fail|invalid credentials|failed login|invalid token|unauthorized|permission denied|new administrator|admin.*(creat|delet|chang)|hook.*(error|fail)/i;
+    }
+    return $count;
+}
+
+sub gitea_logs {
+    for my $file (list('GITEA_LOGS')) {
+        my $label = quoted($file);
+        unless (-f $file) { error("Gitea log unavailable: $label"); next }
+        if (run("$work/tail", 'tail', '-n', $cfg{LOG_TAIL_LINES}, '--', $file)) {
+            error("Cannot read Gitea log: $label");
+            next;
+        }
+        my $count = gitea_count("$work/tail");
+        if ($count) { finding("Gitea: $count matching lines in last $cfg{LOG_TAIL_LINES} lines of $label") }
+        else { note("Gitea: no pattern matches in $label") }
+    }
+    for my $unit (list('GITEA_UNITS')) {
+        if (journal($unit)) { error("Cannot read $unit journal"); next }
+        my $count = gitea_count("$work/journal");
+        finding("$unit: $count suspicious/authentication-related journal messages") if $count;
+    }
+}
+
+sub web_scan {
+    my ($key, $label, $callback) = @_;
+    for my $root (list($key)) {
+        unless (-d $root && !-l $root) { error("$label root unavailable or symlink: " . quoted($root)); next }
+        traverse($root, "$label scan", $callback, exclusions());
+    }
+}
+
+sub webshells {
+    my $skipped = 0;
+    my $pattern = qr{
+        (eval|assert)\s*\(\s*(base64_decode|gzinflate|gzuncompress|str_rot13)\s*\(
+        | (system|shell_exec|passthru|exec|popen|proc_open|eval|assert)\s*\(\s*\$_(GET|POST|REQUEST|COOKIE)
+        | \$_(GET|POST|REQUEST|COOKIE)\s*\[[^\]]+\]\s*\(
+    }ix;
+    web_scan('WEB_ROOTS', 'Web', sub {
+        my ($p) = @_;
+        return unless -f $p && !-l $p && $p =~ /\.(?:php[0-9]?|phtml|phar|inc|php\..*|pht)\z/is;
+        if (-s $p > $cfg{WEB_MAX_BYTES}) { ++$skipped; return }
+        sysopen my $fh, $p, O_RDONLY | O_NOFOLLOW | O_NONBLOCK or return error('Cannot scan web file: ' . quoted($p));
+        while (<$fh>) {
+            if (/$pattern/) { finding('Possible PHP webshell pattern: ' . quoted($p)); last }
+        }
+        error('Cannot scan web file: ' . quoted($p)) if $fh->error;
+    });
+    note("PHP scan skipped $skipped files exceeding WEB_MAX_BYTES") if $skipped;
+    note('No PHP web roots configured') unless list('WEB_ROOTS');
+}
+
+sub upload_scan {
+    my ($type) = @_;
+    return if $type eq 'quick' && !$cfg{UPLOAD_QUICK};
+    for my $root (list('UPLOAD_ROOTS')) {
+        unless (-d $root && !-l $root) { error('Upload root unavailable or symlink: ' . quoted($root)); next }
+        my $cutoff = time - 60 * $cfg{UPLOAD_LOOKBACK_MIN};
+        traverse($root, 'upload scan', sub {
+            my ($p) = @_;
+            my @s = lstat $p or return error('Cannot stat upload: ' . quoted($p));
+            return finding('Symlink in upload tree: ' . quoted($p)) if S_ISLNK($s[2]);
+            return unless S_ISREG($s[2]);
+            return if $type eq 'quick' && $s[9] < $cutoff && $s[10] < $cutoff;
+            if ($p =~ /\.(php(?:[0-9.].*)?|phtml|phar|pht|cgi|pl|py|sh|jsp|aspx?|shtml|fcgi)\z/is) {
+                finding('Script-like filename in upload tree: ' . quoted($p));
+            } elsif ($p =~ m{/(\.htaccess|\.user\.ini|php\.ini|web\.config)\z}i) {
+                finding('Server/runtime control file in upload tree: ' . quoted($p));
+            }
+            finding('Executable permission in upload tree: ' . quoted($p)) if $s[2] & 0111;
+            return error('Cannot inspect upload prefix: ' . quoted($p))
+                if run("$work/prefix", 'timeout', $cfg{SCAN_TIMEOUT}, 'head', '-c', $cfg{UPLOAD_SAMPLE_BYTES}, '--', $p);
+            finding('PHP opening tag in upload content (any extension): ' . quoted($p))
+                if contents("$work/prefix") =~ /<\?(php(\s|$)|=)/im;
+        }, exclusions('UPLOAD_EXCLUDE_PATHS'));
+        note("Upload tree checked ($type): " . quoted($root));
+    }
+    note('No upload roots configured') unless list('UPLOAD_ROOTS');
+}
+
+sub web_code_permissions {
+    return unless list('WEB_CODE_ROOTS');
+    my (%uids, %gids);
+    for my $user (list('WEB_SERVICE_USERS')) {
+        my $uid = capture('id', '-u', '--', $user);
+        my $groups = capture('id', '-G', '--', $user);
+        unless (defined $uid && defined $groups) { error('Unknown web service account: ' . quoted($user)); next }
+        chomp $uid;
+        $uids{$uid} = 1;
+        $gids{$_} = 1 for split ' ', $groups;
+    }
+    web_scan('WEB_CODE_ROOTS', 'Immutable code', sub {
+        my ($p) = @_;
+        my @s = lstat $p or return error('Cannot inspect code permissions: ' . quoted($p));
+        my $mode = $s[2];
+        return unless S_ISREG($mode) || S_ISDIR($mode);
+        finding('Immutable code writable by web account or everyone: ' . quoted($p))
+            if ($mode & 0002) || (($mode & 0200) && $uids{$s[4]}) || (($mode & 0020) && $gids{$s[5]});
+    });
+}
+
+sub show_lines {
+    my ($file, $limit) = @_;
+    my $range = $limit ? "1,${limit}l" : 'l';
+    error('Cannot display package report') if system('sed', '-n', $range, '--', $file);
+}
+
+sub package_check {
+    return unless $cfg{CHECK_DPKG};
+    my $rc = run("$work/dpkg", 'timeout', $cfg{SCAN_TIMEOUT}, 'dpkg', '-V');
+    error("dpkg -V failed (exit $rc)") if $rc;
+    error('dpkg -V emitted diagnostics; inspect manually') if -s "$work/dpkg.err";
+    if (-s "$work/dpkg") {
+        finding('dpkg -V reported changed/missing package files (including legitimate configuration changes)');
+        show_lines("$work/dpkg");
+    }
+}
+
+sub package_update_check {
+    return unless $cfg{CHECK_UPDATES};
+    my $dir = '/var/lib/apt/lists';
+    return error('APT package indexes are unavailable') unless -d $dir;
+    my $newest = 0;
+    for (glob "$dir/*") {
+        next unless -f && !-l;
+        my $mtime = (stat)[9];
+        $newest = $mtime if $mtime > $newest;
+    }
+    if ($newest) {
+        my $age = int((time - $newest) / 3600);
+        $age = 0 if $age < 0;
+        my $msg = "APT package indexes are approximately $age hours old";
+        if ($age > $cfg{APT_MAX_INDEX_AGE_HOURS}) {
+            finding("$msg (limit $cfg{APT_MAX_INDEX_AGE_HOURS}); update results may be stale");
+        } else { note($msg) }
+    } else { error('APT package indexes are empty; run apt update through normal maintenance') }
+
+    my $limit = $cfg{UPDATE_MAX_LINES};
+    my $rc = run("$work/apt", 'timeout', $cfg{SCAN_TIMEOUT}, qw(apt-get -s -o Debug::NoLocking=1 dist-upgrade));
+    if ($rc) {
+        error("APT upgrade simulation failed (exit $rc)");
+        show_lines("$work/apt.err", $limit);
+        return;
+    }
+    my $fh = input("$work/apt");
+    my ($security, $regular, $removals) = (0, 0, 0);
+    my @actions;
+    while (<$fh>) {
+        next unless /^(Inst|Remv) /;
+        if ($1 eq 'Remv') { ++$removals }
+        elsif (/security|UbuntuESM/i) { ++$security }
+        else { ++$regular }
+        push @actions, $_ if @actions < $limit;
+    }
+    finding("$security pending package action(s) appear to come from a security/ESM repository") if $security;
+    finding("$regular other pending package upgrade action(s)") if $regular;
+    finding("$removals package removal action(s) proposed by dist-upgrade simulation; review manually") if $removals;
+    if (@actions) {
+        write_file("$work/actions", join('', @actions));
+        show_lines("$work/actions");
+        note("APT action report truncated at UPDATE_MAX_LINES=$limit") if $security + $regular + $removals > $limit;
+    } else { note('APT simulation reports no pending package upgrade actions') }
+    if (-e '/var/run/reboot-required') {
+        finding('System reboot is required to complete installed updates');
+        show_lines('/var/run/reboot-required.pkgs', $limit) if -f '/var/run/reboot-required.pkgs';
+    } else { note('No /var/run/reboot-required marker present') }
+}
+
+sub vulnerability_check {
+    return unless $cfg{CHECK_CVE};
+    my $backend = $cfg{CVE_BACKEND};
+    my $os = -r '/etc/os-release' ? contents('/etc/os-release') : '';
+    my ($id) = $os =~ /^ID=["']?([^"'\n]+)/m;
+    my ($suite) = $os =~ /^VERSION_CODENAME=["']?([^"'\n]+)/m;
+    if ($backend eq 'auto') {
+        my %backends = (debian => 'debsecan', ubuntu => 'ubuntu-pro');
+        $id //= 'unknown';
+        $backend = $backends{$id} // return error('No automatic CVE backend for derivative/unsupported OS id=' .
+            quoted($id) . '; do not assume Debian/Ubuntu package status applies');
+    }
+    my $debian = $backend eq 'debsecan';
+    return error('Cannot determine Debian VERSION_CODENAME for debsecan') if $debian && !$suite;
+    my @cmd = $debian ? ('debsecan', '--suite', $suite, '--format', 'summary') : qw(pro security-status --format text);
+    my $limit = $cfg{CVE_MAX_LINES};
+    my $rc = run("$work/cve", 'timeout', $cfg{CVE_TIMEOUT}, @cmd);
+    if ($rc) {
+        error("$cmd[0] failed (exit $rc); security metadata may be unavailable or stale");
+        show_lines("$work/cve.err", $limit);
+        return;
+    }
+    my $fh = input("$work/cve");
+    my ($count, $updates) = (0, 0);
+    while (<$fh>) {
+        ++$count if /CVE-[0-9]{4}-[0-9]+/;
+        ++$updates if /(^|[^0-9])[1-9][0-9]*.*security updates?/i;
+    }
+    if ($debian) {
+        if ($count) {
+            finding("debsecan reports $count installed-package vulnerability entries; review urgency and fix availability");
+            show_lines("$work/cve", $limit);
+            note("CVE report truncated at CVE_MAX_LINES=$limit") if $count > $limit;
+        } else { note("debsecan reports no known installed-package vulnerabilities for suite $suite") }
+    } else {
+        if ($updates) { finding('Ubuntu security status reports security updates requiring review') }
+        else { note('Ubuntu security status returned no non-zero security-update count') }
+        show_lines("$work/cve", $limit);
+    }
+    note('CVE scope covers distribution packages only; review containers, vendored code and application dependencies separately');
+}
+
+sub check {
+    my ($type) = @_;
+    my $current = "$work/current";
+    note("security-check $VERSION host=" . hostname() . " mode=$type UTC=" . utc());
+    snapshot($current, $type);
+    my $old = eval { baseline() };
+    if ($@) { error('Approved baseline invalid or altered; no comparison possible') }
+    elsif (!$old) { error('No approved baseline; heuristic checks only') }
+    else {
+        finding('Configuration differs from approved baseline; review scope')
+            if contents("$old/config.sha256") ne contents("$current/config.sha256");
+        compare($old, $current, $_) for ($type eq 'full' ? @full : @quick);
+    }
+    accounts();
+    processes();
+    $cfg{SSH_LOOKBACK_MIN} = $cfg{FULL_LOOKBACK_MIN} if $type eq 'full';
+    ssh_logs();
+    outbound();
+    apache_logs();
+    gitea_logs();
+    upload_scan($type);
+    if ($type eq 'full') {
+        webshells();
+        web_code_permissions();
+        package_check();
+        package_update_check();
+        vulnerability_check();
+    }
+    say "SUMMARY warnings=$warnings errors=$errors";
+    return $errors ? 2 : $warnings ? 1 : 0;
+}
+
+sub notify_mail {
+    my ($status, $type, $report) = @_;
+    return unless length $cfg{MAIL_TO};
+    my $file = "$STATE/last-alert-$type";
+    return write_file($file, "clear\n") unless $status;
+    my $sha = Digest::SHA->new(256);
+    my $fh = input($report);
+    while (<$fh>) { $sha->add($_) if /^(?:(?:WARN|ERROR|SUMMARY) |[+-][^+-])/ }
+    my $digest = $sha->hexdigest . "  -\n";
+    return if !$cfg{MAIL_REPEAT} && -f $file && contents($file) eq $digest;
+    local $SIG{PIPE} = 'IGNORE';
+    my $name = hostname();
+    $name =~ s/[\r\n]//g;
+    open my $mail, '|-', '/usr/sbin/sendmail', '-t', '-oi' or fail('Mail notification failed');
+    print $mail "To: $cfg{MAIL_TO}\nSubject: security-check $name $type status=$status\n",
+        "Content-Type: text/plain; charset=UTF-8\n\nReview root-only report on host $name: $LOG/audit.log\n";
+    close $mail or fail('Mail notification failed');
+    write_file($file, $digest);
+}
+
+sub report {
+    my ($type) = @_;
+    my $path = "$work/report";
+    open my $out, '>&', \*STDOUT or fail('Cannot save stdout');
+    open my $err, '>&', \*STDERR or fail('Cannot save stderr');
+    open STDOUT, '>', $path or fail('Cannot create report');
+    open STDERR, '>&', \*STDOUT or fail('Cannot redirect diagnostics');
+    $| = 1;
+    my $rc = eval { check($type) };
+    if ($@) { print "ERROR $@"; $rc = 2 }
+    close STDOUT or $rc = 2;
+    open STDOUT, '>&', $out or fail('Cannot restore stdout');
+    open STDERR, '>&', $err or fail('Cannot restore stderr');
+    my $fh = input($path);
+    open my $log, '>>', "$LOG/audit.log" or fail('Cannot append audit.log');
+    while (<$fh>) {
+        print;
+        print $log $_ or fail('Cannot append audit.log');
+    }
+    close $log or fail('Cannot append audit.log');
+    notify_mail($rc, $type, $path);
+    return $rc;
+}
+
+sub usage {
+    print <<'HELP';
 Usage: security-check.sh --quick | --full | --candidate | --review ID
-       security-check.sh --approve ID SHA256 | --status | --help
+       security-check.sh --approve ID SHA256 | --status | --check-config FILE | --help
 Exit: 0 no warnings/success; 1 findings; 2 incomplete/error; 75 lock busy.
 Candidate is never automatically approved. Review and verify independently.
 HELP
 }
-main() {
-    # --help deliberately works without root or an installed configuration.
-    case ${1:-} in --help|-h) usage; exit 0;; esac
-    (( EUID == 0 )) || die "Must run as root"
-    read_config
-    [[ -r /etc/machine-id ]] || die "Missing machine-id"
-    read -r HOST_ID < /etc/machine-id || die "Cannot read machine-id"
-    [[ -n $HOST_ID ]] || die "Empty machine-id"
-    for d in "$STATE" "$STATE/candidates" "$LOG"; do private_dir "$d" || die "Missing or insecure directory: $d"; done
-    exec 9>"$STATE/lock" || die "Cannot open lock"
-    if [[ ${1:-} == --full ]]; then
-        flock -w 900 9 || { say "Another check is running; full scan not started"; exit 75; }
-    else
-        flock -n 9 || { say "Another check is running"; exit 75; }
-    fi
-    WORK=$(mktemp -d "$STATE/work.XXXXXXXX") || die "Cannot create working directory"
-    # WORK always lives below private state. Signal handling uses the EXIT trap
-    # for cleanup and turns an interrupted/incomplete run into exit status 2.
-    trap '[[ -n $WORK && -d $WORK ]] && rm -rf -- "$WORK"' EXIT
-    trap 'exit 2' HUP INT TERM
-    local id digest rc type dest name
-    case ${1:-} in
-        --quick|--full)
-            (( $# == 1 )) || die "Unexpected arguments"
-            type=${1#--}
-            REPORT=$WORK/report
-            run_check "$type" > "$REPORT" 2>&1; rc=$?
-            cat "$REPORT"
-            cat "$REPORT" >> "$LOG/audit.log" || { say "ERROR Cannot append audit.log" >&2; rc=2; }
-            notify_mail "$rc" "$type" || { say "ERROR Mail notification failed" >&2; rc=2; }
-            exit "$rc";;
-        --candidate)
-            (( $# == 1 )) || die "Unexpected arguments"
-            id="$(date -u +%Y%m%dT%H%M%SZ)-${WORK##*.}"
-            dest=$WORK/candidate
-            snapshot "$dest" full || err "Candidate snapshot failed"
-            (( ERROR == 0 )) || die "Incomplete candidate; not retained"
-            digest=$(candidate_digest "$dest") || die "Cannot seal candidate"
-            mv -T -- "$dest" "$STATE/candidates/$id" || die "Cannot retain candidate"
-            say "Candidate: $id"
-            say "SHA256:    $digest"
-            say "Not approved. Review with --review $id";;
-        --review)
-            (( $# == 2 )) && valid_id "$2" || die "Provide valid candidate ID"
-            dest=$STATE/candidates/$2
-            private_dir "$dest" || die "No candidate"
-            digest=$(candidate_digest "$dest") || die "Invalid candidate"
-            say "Candidate: $2  SHA256: $digest"
-            if ! get_baseline; then die "Current baseline invalid"; fi
-            for name in quick.tsv ports.tsv accounts.tsv full.tsv privileged.tsv; do
-                if [[ -n $BASELINE ]]; then compare "$BASELINE/$name" "$dest/$name" "$name"; else say "--- $name ---"; cat "$dest/$name"; fi
-            done
-            (( ERROR == 0 )) || exit 2;;
-        --approve)
-            (( $# == 3 )) && valid_id "$2" && [[ $3 =~ ^[a-f0-9]{64}$ ]] || die "Provide candidate ID and reviewed SHA256"
-            dest=$STATE/candidates/$2
-            private_dir "$dest" || die "No candidate"
-            [[ $(cat "$dest/host") == "$HOST_ID" ]] || die "Host mismatch"
-            sha256sum < "$CONFIG" > "$WORK/config.sha256" || die "Cannot hash configuration"
-            cmp -s "$WORK/config.sha256" "$dest/config.sha256" || die "Configuration changed since candidate"
-            digest=$(candidate_digest "$dest") || die "Invalid candidate"
-            [[ $digest == "$3" ]] || die "Digest mismatch"
-            # Single atomic pointer includes candidate ID and its reviewed hash.
-            printf '%s %s\n' "$2" "$digest" > "$WORK/approved" || die "Cannot write approval"
-            mv -T -- "$WORK/approved" "$STATE/current" || die "Cannot commit approval"
-            printf 'INFO  approved candidate %s digest=%s UTC=%s\n' "$2" "$digest" "$(date -u +%FT%TZ)" >> "$LOG/audit.log" || die "Approval committed but logging failed"
-            say "Approved $2";;
-        --status)
-            (( $# == 1 )) || die "Unexpected arguments"
-            get_baseline || die "Invalid baseline"
-            if [[ -n $BASELINE ]]; then say "Approved: ${BASELINE##*/}"; else say "No approved baseline"; fi
-            say "Candidates:"; ls -1 -- "$STATE/candidates";;
-        *) usage; exit 2;;
-    esac
+
+sub main {
+    my ($mode, $id, $approved) = @_;
+    $mode //= '';
+    if ($mode eq '--help' || $mode eq '-h') { usage(); return 0 }
+    if ($mode eq '--check-config') {
+        fail('Provide a configuration file') unless @_ == 2;
+        load_config($id);
+        say 'Configuration valid';
+        return 0;
+    }
+    fail('Must run as root') if $>;
+    read_config();
+    $host = contents('/etc/machine-id');
+    chomp $host;
+    fail('Empty machine-id') unless length $host;
+    for ($STATE, "$STATE/candidates", $LOG) {
+        fail("Missing or insecure directory: $_") unless private_dir($_);
+    }
+    open my $lock, '>', "$STATE/lock" or fail('Cannot open lock');
+    my $deadline = time + ($mode eq '--full' ? 900 : 0);
+    until (flock($lock, LOCK_EX | LOCK_NB)) {
+        if (time >= $deadline) {
+            say 'Another check is running' . ($mode eq '--full' ? '; full scan not started' : '');
+            return 75;
+        }
+        sleep 1;
+    }
+    local @SIG{qw(HUP INT TERM)} = (sub { exit 2 }) x 3;
+    my $tmp = File::Temp->newdir('work.XXXXXXXX', DIR => $STATE);
+    $work = "$tmp";
+    fail('Unexpected arguments') if $mode =~ /^--(quick|full|candidate|status)$/ && @_ != 1;
+    return report($1) if $mode =~ /^--(quick|full)$/;
+    if ($mode eq '--candidate') {
+        # File::Temp also uses underscores, which candidate IDs cannot contain.
+        my ($suffix) = $work =~ /\.([a-zA-Z0-9_]+)\z/;
+        fail('Invalid working directory') unless defined $suffix;
+        $suffix =~ s/_/X/g;
+        $id = utc('%Y%m%dT%H%M%SZ') . "-$suffix";
+        my $dest = "$work/candidate";
+        snapshot($dest, 'full');
+        fail('Incomplete candidate; not retained') if $errors;
+        my $digest = digest($dest);
+        rename $dest, "$STATE/candidates/$id" or fail('Cannot retain candidate');
+        say "Candidate: $id\nSHA256:    $digest\nNot approved. Review with --review $id";
+    } elsif ($mode eq '--review' || $mode eq '--approve') {
+        my $review = $mode eq '--review';
+        fail('Provide valid candidate ID') unless defined $id && $id =~ $valid_id;
+        fail('Unexpected arguments') if $review && @_ != 2;
+        fail('Provide candidate ID and reviewed SHA256') unless $review || (@_ == 3 && $approved =~ $valid_hash);
+        my $dest = "$STATE/candidates/$id";
+        fail('No candidate') unless private_dir($dest);
+        my $digest = digest($dest);
+        if ($review) {
+            say "Candidate: $id  SHA256: $digest";
+            my $old = baseline();
+            for (@full) {
+                if ($old) { compare($old, $dest, $_) }
+                else { say "--- $_ ---"; print contents("$dest/$_") }
+            }
+        } else {
+            fail('Host mismatch') unless contents("$dest/host") eq "$host\n";
+            fail('Configuration changed since candidate') unless contents("$dest/config.sha256") eq "$config_hash  -\n"
+                && (file_hash($CONFIG) // '') eq $config_hash;
+            fail('Digest mismatch') unless $approved eq $digest;
+            write_file("$work/approved", "$id $digest\n");
+            rename "$work/approved", "$STATE/current" or fail('Cannot commit approval');
+            write_file("$LOG/audit.log", "INFO  approved candidate $id digest=$digest UTC=" . utc() . "\n", '>>');
+            say "Approved $id";
+        }
+    } elsif ($mode eq '--status') {
+        my $old = baseline();
+        say $old ? 'Approved: ' . substr($old, length("$STATE/candidates/")) : 'No approved baseline';
+        say 'Candidates:';
+        opendir my $dh, "$STATE/candidates" or fail('Cannot list candidates');
+        say quoted($_) for sort grep { !/^\./ } readdir $dh;
+    } else { usage(); return 2 }
+    return $errors ? 2 : 0;
 }
-# Keep the file sourceable by the isolated test harness without executing main.
-if [[ ${BASH_SOURCE[0]} == "$0" ]]; then main "$@"; fi
+
+sub execute {
+    my $rc = eval { main(@_) };
+    if ($@) { print STDERR "ERROR $@"; return 2 }
+    return $rc;
+}
+
+exit execute(@ARGV) unless caller;
+1;

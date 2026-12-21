@@ -7,9 +7,9 @@ ports and application code. It also checks for suspicious processes, web
 application activity and overdue updates, with optional distribution-specific
 vulnerability reporting.
 
-The tool is designed for Debian, Ubuntu and Linux Mint systems using Bash,
-systemd and APT. It runs locally as root and can be scheduled with systemd
-timers. Findings are reported in a private audit log and, optionally, by email.
+The tool is designed for Debian, Ubuntu and Linux Mint systems using Perl and Bash,
+APT and the system journal. It runs locally as root and can be scheduled with
+cron. Findings are reported in a private audit log and, optionally, by email.
 
 The current version is **1.2.1**, licensed under the [Apache License 2.0](LICENSE).
 
@@ -32,8 +32,8 @@ The current version is **1.2.1**, licensed under the [Apache License 2.0](LICENS
 
 ### Requirements
 
-- A trusted Debian-family Linux system with Bash, GNU coreutils and findutils,
-  systemd, dpkg and APT.
+- A trusted Debian-family Linux system with Perl, Bash, GNU coreutils and findutils,
+  journalctl, dpkg and APT. Install cron for scheduled scans.
 - Root privileges for installation and scanning.
 - A local sendmail-compatible mail transfer agent if email alerts are wanted.
 - Optional distribution-specific tools for vulnerability reporting.
@@ -56,15 +56,15 @@ systems.
 git clone https://github.com/hdijkema/security-check.git
 cd security-check
 less security-check.sh
-less install.sh
+less install.pl SecurityCheckRelease.pm
 
-sudo apt install bash coreutils findutils grep sed gawk diffutils util-linux iproute2 logrotate
-sudo ./install.sh
+sudo apt install cron perl bash coreutils findutils grep sed gawk diffutils util-linux iproute2 logrotate
+sudo ./install.pl
 ```
 
 The installer creates the necessary directories, copies the scanner and
-configuration wizard, and installs the systemd units and logrotate
-configuration. Enable the timers after configuring and approving a baseline.
+configuration wizard, and installs the logrotate configuration. It leaves
+your crontab unchanged.
 The installer refuses to overwrite an existing installation. For an
 existing installation, use the [update procedure](#updating-security-check).
 
@@ -75,9 +75,9 @@ local system and suggests web roots, application files, upload directories,
 log locations and service accounts.
 
 ```bash
-sudo security-check-configure --output /etc/security-check/security-new.conf
-sudo less /etc/security-check/security-new.conf
-sudo bash -n /etc/security-check/security-new.conf
+sudo security-check-configure --output /etc/security-check/security-new.ini
+sudo less /etc/security-check/security-new.ini
+sudo security-check.sh --check-config /etc/security-check/security-new.ini
 ```
 
 Press Enter at the question about advanced settings to accept the suggested
@@ -89,8 +89,8 @@ configuration.
 
 ```bash
 sudo install -o root -g root -m 0600 \
-  /etc/security-check/security-new.conf \
-  /etc/security-check/security.conf
+  /etc/security-check/security-new.ini \
+  /etc/security-check/security.ini
 ```
 
 Choose a different output filename if the proposed file already exists. The
@@ -108,40 +108,44 @@ and exit with status 2. Their heuristic checks still run. Investigate the
 results, verify the host independently and follow the
 [baseline approval procedure](#creating-a-trusted-baseline).
 
-### 4. Establish a baseline
+### 4. Schedule scans with cron
+
+Follow the [cron instructions](INSTALL.md#4-schedule-scans-with-cron)
+before creating the baseline so it includes the root crontab.
+
+### 5. Establish a baseline
 
 Follow the [baseline approval procedure](#creating-a-trusted-baseline) to
 create a candidate inventory, verify its contents and approve its exact digest.
 
-### 5. Enable periodic checks
-
-Once you have approved a trusted baseline, enable the timers.
-
-```bash
-sudo systemctl enable --now security-check-quick.timer security-check-full.timer
-systemctl list-timers 'security-check-*'
-```
-
-The quick check runs every 15 minutes. The full check runs daily at approximately
-03:07 local time.
-
 ## Configuration
 
-The active configuration is stored in `/etc/security-check/security.conf`.
-It is a Bash file executed by a root process. Keep it root-owned with mode
-`0600` and restrict its contents to trusted code.
+The active configuration is stored in `/etc/security-check/security.ini`.
+The scanner reads INI data without executing commands or expanding environment
+variables. Keep the active file root-owned with mode `0600`.
 
 Use the wizard to generate a proposal or edit the existing configuration
 directly.
 
 ```bash
-sudoedit /etc/security-check/security.conf
+sudoedit /etc/security-check/security.ini
 ```
 
-The [example configuration](security.conf) documents the available settings.
-For complete defaults, see [security-check.sh](security-check.sh). Arrays can
-be assigned with `NAME=(...)` or extended with `NAME+=(...)`. Boolean
-settings accept `0` to disable a check or `1` to enable it.
+The [example configuration](security.ini) documents the available settings.
+For complete defaults, see [security-check.sh](security-check.sh). Start the
+file with one `[security-check]` section. All examples below belong in that
+section. Setting names are case-sensitive. Use `0` or `1` for switches.
+Place comments beginning with `#` or `;` on separate lines.
+
+- Repeat a list key with `=` to replace its defaults, one entry per line.
+- Use `+=` instead to extend the defaults. Do not mix both forms for one key.
+- Leave a list value empty to clear it. Omit a key to keep its defaults.
+- Spaces inside values are literal. Use double quotes to preserve leading
+  or trailing spaces. Inside quotes, use `\"`, `\\` and `\xHH` for a quote,
+  a backslash and a hexadecimal byte respectively.
+
+Run `security-check.sh --check-config FILE` to validate settings without
+scanning. The active file's ownership and permissions are checked at scan time.
 
 ### Automatic discovery
 
@@ -201,9 +205,9 @@ application-specific files when needed.
 For example, an application installed outside the standard system paths may
 need these additions.
 
-```bash
-APP_PATHS+=(/opt/example-app)
-QUICK_APP_PATHS+=(/opt/example-app/config)
+```ini
+APP_PATHS+=/opt/example-app
+QUICK_APP_PATHS+=/opt/example-app/config
 ```
 
 Prefer stable application code and configuration over entire databases,
@@ -214,7 +218,7 @@ produces a scan error.
 Paths must be absolute. Ordinary scan roots cannot be `/`. File traversal
 stays within each configured root's filesystem, so separately mounted
 directories need their own entries. For example, include an additional
-filesystem in the SUID inventory with `SUID_ROOTS=(/ /data)` if appropriate.
+filesystem in the SUID inventory with `SUID_ROOTS+=/data` if appropriate.
 
 Exclusion patterns use GNU find's `-path` glob syntax. Excluding a directory
 itself prunes its entire subtree during manifest and PHP scans. The dedicated
@@ -282,9 +286,10 @@ bound to the host's `/etc/machine-id` and the configuration used to create it.
 | `security-check.sh --review ID` | Inspect a candidate or its differences |
 | `security-check.sh --approve ID SHA256` | Approve the reviewed candidate |
 | `security-check.sh --status` | Show the active baseline and available candidates |
+| `security-check.sh --check-config FILE` | Validate INI settings without running a scan |
 | `security-check.sh --help` | Show the command-line interface |
 
-All commands except `--help` require root. Checks print a report containing
+Only `--help` and `--check-config FILE` work without root. Checks print a report containing
 `INFO`, `WARN` and `ERROR` messages followed by a summary.
 
 | Exit status | Meaning |
@@ -292,11 +297,9 @@ All commands except `--help` require root. Checks print a report containing
 | `0` | The requested command completed successfully, or a scan reported no findings |
 | `1` | The scan completed with warnings that require review |
 | `2` | An error or incomplete check, including an invalid or missing baseline |
-| `75` | The operation was skipped because another scan holds the lock |
+| `75` | The operation was skipped because another scan or update holds the lock |
 
-A successful `--review` returns 0 even when differences are present. Systemd
-accepts exit statuses 1 and 75 for the scan services, so inspect their reports
-as well as their service status.
+A successful `--review` returns 0 even when differences are present.
 
 Investigate unexpected findings in context. A change to an SSH key, a new
 listening port, a script in an upload directory or a changed package file
@@ -316,37 +319,14 @@ baseline needs investigation and recovery from an independently trusted copy.
 
 ## Scheduled monitoring
 
-The included systemd timers use the following schedule.
+Use [root's crontab](INSTALL.md#4-schedule-scans-with-cron) to run a quick
+scan every 15 minutes and a full scan at 03:07 local time. Cron skips jobs
+while the computer is off. The example commands lower CPU and I/O priority
+and set time limits of 45 minutes for quick scans and 6 hours for full scans.
 
-| Timer | Schedule | Random delay |
-|---|---|---|
-| `security-check-quick.timer` | Every 15 minutes | Up to 30 seconds |
-| `security-check-full.timer` | Daily at 03:07 local time | Up to 5 minutes |
-
-Persistent timers catch up on a missed calendar trigger after the system
-returns online. The services use a shared lock to avoid overlapping scans.
-Quick scans skip immediately if the lock is held, and full scans wait for up
-to 15 minutes. The systemd time limits are 45 minutes for quick scans and
-6 hours for full scans. Both run with reduced CPU and I/O priority.
-
-Use these commands to inspect timers and run or inspect a service.
-
-```bash
-systemctl list-timers 'security-check-*'
-sudo systemctl start security-check-quick.service
-sudo journalctl -u security-check-quick.service -n 100 --no-pager
-sudo journalctl -u security-check-full.service -n 100 --no-pager
-```
-
-To pause scheduled checks for maintenance, disable both timers and wait for
-any active scan to finish.
-
-```bash
-sudo systemctl disable --now security-check-quick.timer security-check-full.timer
-```
-
-Re-enable the timers when maintenance is complete. Monitor missed or skipped
-runs and service timeouts as part of normal operations.
+Scans and updates share a lock. Quick scans skip immediately if the lock is
+held. Full scans wait up to 15 minutes. Check the private audit log for
+completed scans. Investigate missing reports and unexpected gaps.
 
 ## What is checked
 
@@ -389,7 +369,7 @@ integrity manifest root.
 ### Accounts, SSH and network activity
 
 Successful root SSH logins are reported. With a non-empty
-`ALLOWED_SSH_IPS` array, successful logins from other addresses also produce
+`ALLOWED_SSH_IPS` list, successful logins from other addresses also produce
 warnings. Failed-login detection counts journal messages, with a default
 threshold of 20 over the configured lookback window. Check that the configured
 `SSH_UNITS` actually contain authentication messages on your system.
@@ -397,10 +377,11 @@ threshold of 20 over the configured lookback window. Check that the configured
 An optional established TCP peer check can be enabled once you know which
 peers are expected.
 
-```bash
+```ini
 CHECK_OUTBOUND=1
 OUTBOUND_MODE=likely-outbound
-ALLOWED_REMOTE_IPS=(192.0.2.10 2001:db8::10)
+ALLOWED_REMOTE_IPS=192.0.2.10
+ALLOWED_REMOTE_IPS=2001:db8::10
 ```
 
 Use exact numeric IP addresses. The `all` mode includes incoming connections.
@@ -422,15 +403,16 @@ log files used by your applications.
 
 ### Web servers and PHP applications
 
-```bash
-WEB_ROOTS=(/data/www/example/public)
-QUICK_APP_PATHS+=(/data/www/example/config)
-WEB_CODE_ROOTS=(/data/www/example/src /data/www/example/vendor)
-WEB_SERVICE_USERS=(www-data)
-UPLOAD_ROOTS=(/data/www/example/public/uploads)
+```ini
+WEB_ROOTS=/data/www/example/public
+QUICK_APP_PATHS+=/data/www/example/config
+WEB_CODE_ROOTS=/data/www/example/src
+WEB_CODE_ROOTS=/data/www/example/vendor
+WEB_SERVICE_USERS=www-data
+UPLOAD_ROOTS=/data/www/example/public/uploads
 
-APACHE_LOG_DIRS=(/data/log/apache2)
-APACHE_LOGS=(/var/log/apache2/example-access.log)
+APACHE_LOG_DIRS=/data/log/apache2
+APACHE_LOGS=/var/log/apache2/example-access.log
 ```
 
 With `APACHE_AUTO_LOGS=1` (the default), security-check discovers active log
@@ -472,9 +454,9 @@ If expected upload activity creates too many integrity differences, you can
 exclude that specific upload directory from the baseline while keeping its
 dedicated scan enabled.
 
-```bash
-EXCLUDE_PATHS+=('/data/www/example/public/uploads')
-UPLOAD_ROOTS=(/data/www/example/public/uploads)
+```ini
+EXCLUDE_PATHS+=/data/www/example/public/uploads
+UPLOAD_ROOTS=/data/www/example/public/uploads
 ```
 
 Use `UPLOAD_EXCLUDE_PATHS` only for intentional gaps in upload monitoring.
@@ -487,10 +469,11 @@ data directories.
 
 ### Gitea
 
-```bash
-APP_PATHS+=(/srv/gitea/gitea /srv/gitea/custom/conf)
-GITEA_UNITS=(gitea.service)
-GITEA_LOGS=(/srv/gitea/log/gitea.log)
+```ini
+APP_PATHS+=/srv/gitea/gitea
+APP_PATHS+=/srv/gitea/custom/conf
+GITEA_UNITS=gitea.service
+GITEA_LOGS=/srv/gitea/log/gitea.log
 ```
 
 Verify the actual systemd unit and log configuration before enabling these paths.
@@ -511,7 +494,7 @@ separate application-level review.
 
 The full scan enables the APT check by default.
 
-```bash
+```ini
 CHECK_UPDATES=1
 APT_MAX_INDEX_AGE_HOURS=48
 UPDATE_MAX_LINES=200
@@ -530,7 +513,7 @@ security updates through your normal maintenance procedure.
 
 Enable this after installing and testing the appropriate distribution tool.
 
-```bash
+```ini
 CHECK_CVE=1
 CVE_BACKEND=auto
 CVE_TIMEOUT=300
@@ -566,7 +549,7 @@ installed through Composer, npm, pip, Go or Cargo require additional tools.
 
 Configure a single recipient in the active configuration.
 
-```bash
+```ini
 MAIL_TO=admin@example.org
 MAIL_REPEAT=0
 ```
@@ -587,8 +570,7 @@ The installer uses the following locations.
 |---|---|
 | `/usr/local/sbin/security-check.sh` | Scanner |
 | `/usr/local/sbin/security-check-configure` | Configuration wizard |
-| `/etc/security-check/security.conf` | Active configuration |
-| `/etc/systemd/system/security-check-{quick,full}.{service,timer}` | Scheduled scans |
+| `/etc/security-check/security.ini` | Active configuration |
 | `/etc/logrotate.d/security-check` | Audit log rotation |
 | `/var/lib/security-check/` | Private state, candidates and update backups |
 | `/var/log/security-check/audit.log` | Scan results and approvals |
@@ -600,9 +582,8 @@ sudo tail -n 100 /var/log/security-check/audit.log
 ```
 
 The audit log is created on the first scan or approval. Logrotate rotates it
-weekly, retaining 12 compressed rotations (with delayed compression). Systemd
-also captures service output in the journal. Keep the root-owned state and log
-directories at mode `0700`. Reports contain sensitive metadata such as
+weekly, retaining 12 compressed rotations (with delayed compression). Keep the
+root-owned state and log directories at mode `0700`. Reports contain sensitive metadata such as
 accounts, paths, IP addresses and file hashes. Consider forwarding results to
 an independent monitoring host and monitoring scan availability there.
 
@@ -615,17 +596,16 @@ and program files, and ensure manual scans have finished.
 Run the updater from the new source directory.
 
 ```bash
-sudo ./update.sh --dry-run
-sudo ./update.sh
+sudo ./update.pl --dry-run
+sudo ./update.pl
 ```
 
-The updater validates the source, systemd units, release version and
-compatibility of the existing configuration. It creates a private rollback
-backup, stops the scheduled timers, checks for active scan services, and
-replaces the scanner, configurator, unit files and logrotate configuration.
-It preserves the active configuration, baselines, candidates and logs.
-On a failed update it attempts to restore the previous program files and
-timer state.
+The updater validates the source, release version and compatibility of the
+existing configuration. It takes the scan lock and creates a private rollback
+backup before replacing the scanner, configurator and logrotate configuration.
+It preserves the active configuration, crontab, baselines, candidates and logs.
+If the lock is busy, retry after the current scan or update finishes.
+On failure the updater attempts to restore the previous program files.
 
 Backups are retained under `/var/lib/security-check/update-backups/`.
 
@@ -633,13 +613,12 @@ Backups are retained under `/var/lib/security-check/update-backups/`.
 |---|---|
 | `--dry-run` | Validate and display the update plan |
 | `--force` | Reinstall identical files or allow a downgrade |
-| `--leave-stopped` | Keep previously active timers stopped after the update |
 
 At the same version, changed files are installed and identical files are
 reported as up to date. Downgrades require `--force`. Check the audit log
-and timer status after updating.
+and the next scheduled scan after updating.
 
-Review new options in the supplied `security.conf` and merge the desired
+Review new options in the supplied `security.ini` and merge the desired
 settings into your active configuration. Run both scan modes and review any
 scope or integrity differences before approving a replacement baseline.
 
@@ -699,9 +678,12 @@ test system with user namespaces enabled or in a disposable test VM/container
 with root privileges.
 
 ```bash
-for f in security-check.sh configure.sh update.sh install.sh test.sh security.conf; do
-    bash -n "$f" || exit
-done
+perl -c security-check.sh
+perl -c configure.sh
+./security-check.sh --check-config security.ini
+perl -c install.pl
+perl -c update.pl
+bash -n test.sh
 ./test.sh
 ```
 

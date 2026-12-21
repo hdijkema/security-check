@@ -7,44 +7,139 @@ if (( EUID != 0 )); then
     exec unshare -Ur bash "$PWD/test.sh"
 fi
 SCRIPT=$PWD/security-check.sh
-"$PWD/update.sh" --help >/dev/null
-# shellcheck source=/dev/null
-source "$SCRIPT"
+"$PWD/update.pl" --help >/dev/null
+umask 077
+perl -c "$SCRIPT"
+perl -c ./configure.sh
 FIXTURE=$(mktemp -d)
 trap 'rm -rf -- "$FIXTURE"' EXIT
-(
-    # shellcheck source=/dev/null
-    source "$PWD/update.sh"
-    printf 'same\n' > "$FIXTURE/release-file"
-    cp "$FIXTURE/release-file" "$FIXTURE/installed-file"
-    SOURCES=("$FIXTURE/release-file")
-    TARGETS=("$FIXTURE/installed-file")
-    if release_differs; then
-        echo 'FAIL: identical release reported as changed'
-        exit 1
-    fi
-    printf 'changed\n' > "$FIXTURE/release-file"
-    release_differs
-    TARGETS=("$FIXTURE/missing-file")
-    release_differs
-    version_is_older 1.2 1.2.1
-    if version_is_older 1.2.1 1.2; then
-        echo 'FAIL: patch release reported as downgrade'
-        exit 1
-    fi
-)
-GENERATED=$FIXTURE/generated.conf
+./install.pl --help >/dev/null
+mkdir -p "$FIXTURE/bin" "$FIXTURE/host"/{etc/logrotate.d,usr/local/sbin,var/lib,var/log}
+perl - "$FIXTURE" > "$FIXTURE/install-output" <<'PERL'
+package Installer;
+require './install.pl';
+package Updater;
+require './update.pl';
+use strict;
+use warnings;
+my $dir = shift;
+my $root = "$dir/host";
+use Fcntl qw(:flock);
+sub write_test {
+    open my $fh, '>', $_[0] or die $!;
+    print $fh $_[1] or die $!;
+    close $fh or die $!;
+}
+sub read_test {
+    open my $fh, '<', $_[0] or die $!;
+    local $/;
+    return <$fh>;
+}
+my @files = release_files($root);
+validate_release(@files);
+Installer::install_release($root);
+die "Install differs" if release_differs(@files);
+eval { Installer::install_release($root) };
+die "Reinstallation allowed" unless $@ =~ /Refusing to overwrite/;
+my $config = "$root/etc/security-check/security.ini";
+die unless ((stat $config)[2] & 0777) == 0600;
+my $local = read_test($config) . "\n# local settings\n";
+write_test($config, $local);
+my $scanner = $files[0][1];
+die unless version_from($scanner) =~ /^\d+\.\d+\.\d+$/;
+die unless version_is_older('1.2', '1.2.1') && !version_is_older('1.2.1', '1.2');
+update_release($root, {});
+write_test($scanner, "VERSION=999.0\n");
+eval { update_release($root, {}) };
+die "Downgrade allowed" unless $@ =~ /Refusing downgrade/;
+write_test($scanner, read_test('security-check.sh') . "# changed\n");
+my $changed = read_test($scanner);
+my $missing = $files[2][1];
+rename $missing, "$dir/logrotate" or die $!;
+die unless release_differs(@files);
+update_release($root, {'--dry-run' => 1});
+die if -e "$root/var/lib/security-check/update-backups" || -e $missing;
+{
+    open my $lock, '>', "$root/var/lib/security-check/lock" or die $!;
+    flock($lock, LOCK_EX) or die $!;
+    eval { update_release($root, {}) };
+    die "Update ignored lock" unless $@ =~ /retry later/;
+}
+# Force an audit failure after replacement, then verify rollback.
+my $audit = "$root/var/log/security-check/audit.log";
+mkdir $audit or die $!;
+{
+    local $SIG{__WARN__} = sub { print @_ };
+    eval { update_release($root, {}) };
+    die "Expected audit failure" unless $@ =~ /Cannot open audit log/;
+}
+rmdir $audit or die $!;
+die "Rollback failed" if -e $missing || read_test($scanner) ne $changed;
+update_release($root, {});
+die if release_differs(@files) || read_test($config) ne $local;
+die unless read_test($audit) =~ /updated security-check/;
+update_release($root, {'--force' => 1});
+my @updates = read_test($audit) =~ /updated security-check/g;
+die "Force did not reinstall" unless @updates == 2;
+PERL
+echo 'PASS: installation, update, dry run, downgrade protection, scan lock and rollback'
+GENERATED=$FIXTURE/generated.ini
 "$PWD/configure.sh" --defaults --output "$GENERATED" >/dev/null
 [[ $(stat -c %a "$GENERATED") == 600 ]]
-bash -n "$GENERATED"
+"$SCRIPT" --check-config security.ini
+"$SCRIPT" --check-config "$GENERATED"
+perl - <<'PERL'
+require './security-check.sh';
+my %values = parse_ini(<<'INI');
+[security-check]
+; Keep standard quick paths
+QUICK_PATHS += /extra # literal
+APP_PATHS = /one
+APP_PATHS = /two with spaces
+SSH_UNITS =
+INI
+die unless grep { $_ eq '/etc/passwd' } @{$values{QUICK_PATHS}};
+die unless $values{QUICK_PATHS}[-1] eq '/extra # literal';
+die unless join('|', @{$values{APP_PATHS}}) eq '/one|/two with spaces';
+die if @{$values{SSH_UNITS}};
+for my $bad ('UNKNOWN=1', 'CHECK_TEMP+=1', "CHECK_TEMP=0\nCHECK_TEMP=1",
+             "APP_PATHS=/a\nAPP_PATHS+=/b", 'APP_PATHS="/bad\x00"', 'APP_PATHS="/open',
+             '[unexpected]', 'source ./settings') {
+    eval { parse_ini("[security-check]\n$bad\n") };
+    die "Invalid INI accepted: $bad" unless $@;
+}
+PERL
+printf '[security-check]\nSCAN_TIMEOUT=0\n' > "$FIXTURE/invalid.ini"
+rc=0
+"$SCRIPT" --check-config "$FIXTURE/invalid.ini" >/dev/null 2>&1 || rc=$?
+[[ $rc == 2 ]]
 if "$PWD/configure.sh" --defaults --output "$GENERATED" > /dev/null 2>&1; then
     echo 'FAIL: configurator overwrote an existing file'
     exit 1
 fi
-DISCOVERED=$FIXTURE/discovered.conf
+# A literal path must survive the wizard and INI loading without expansion.
+literal="$FIXTURE/a'b "'$(printf expanded)'
+{
+    printf 'y\n%s\n' "$literal"
+    printf '\n%.0s' {1..35}
+} | ./configure.sh --no-discover --output "$FIXTURE/custom.ini" >/dev/null 2>&1
+perl - "$FIXTURE/custom.ini" "$literal" <<'PERL'
+require './security-check.sh';
+load_config($ARGV[0]);
+my @paths = list('APP_PATHS');
+die unless @paths == 1 && $paths[0] eq $ARGV[1];
+PERL
+perl -e 'require "./configure.sh"; print "[security-check]\nAPP_PATHS=", ini_value($ARGV[0]), "\n"' \
+    $'/file"\\name\nCHECK_TEMP=0 ' > "$FIXTURE/escaped.ini"
+perl - "$FIXTURE/escaped.ini" <<'PERL'
+require './security-check.sh';
+my %settings = parse_ini(contents($ARGV[0]));
+die unless $settings{CHECK_TEMP} == 1 && $settings{APP_PATHS}[0] eq "/file\"\\name\nCHECK_TEMP=0 ";
+PERL
+DISCOVERED=$FIXTURE/discovered.ini
 "$PWD/configure.sh" --discover --defaults --output "$DISCOVERED" >/dev/null 2>&1
-bash -n "$DISCOVERED"
-INTERACTIVE=$FIXTURE/interactive.conf
+"$SCRIPT" --check-config "$DISCOVERED"
+INTERACTIVE=$FIXTURE/interactive.ini
 # Default interactive workflow: accept discovery and leave email empty.
 printf '\n\n' | "$PWD/configure.sh" --output "$INTERACTIVE" > "$FIXTURE/wizard-output" 2>&1
 cmp "$DISCOVERED" "$INTERACTIVE"
@@ -68,27 +163,28 @@ printf 'documentroot "%s"\n' "$WEB_FIXTURE/opt/site root" \
 printf "root '%s';\nroot /;\nroot /nonexistent-example;\n" "$WEB_FIXTURE/custom/site" \
     > "$WEB_FIXTURE/etc/nginx/conf.d/example.conf"
 (
-    # shellcheck source=/dev/null
-    source "$PWD/configure.sh"
-    discover_web_config "$WEB_FIXTURE"
-    contains "$WEB_FIXTURE/data/www/site/public" "${CONFIG_WEB_ROOTS[@]}"
-    contains "$WEB_FIXTURE/opt/site root" "${CONFIG_WEB_ROOTS[@]}"
-    contains "$WEB_FIXTURE/custom/site" "${CONFIG_WEB_ROOTS[@]}"
-    (( ${#CONFIG_WEB_ROOTS[@]} == 3 ))
-    contains "$WEB_FIXTURE/data/www/site/public/uploads" "${UPLOAD_ROOTS[@]}"
-    contains "$WEB_FIXTURE/data/www/other-site" "${COMMON_WEB_ROOTS[@]}"
-    contains "$WEB_FIXTURE/opt/www/another-site" "${COMMON_WEB_ROOTS[@]}"
-    (( ${#WEB_ROOTS[@]} == 5 ))
-    contains "$WEB_FIXTURE/etc/nginx" "${QUICK_APP_PATHS[@]}"
+    perl - "$WEB_FIXTURE" <<'PERL'
+require './configure.sh';
+my $root = shift;
+discover_web_config($root);
+sub contains {
+    my ($key, $path) = @_;
+    die "Missing $path in $key" unless grep { $_ eq "$root/$path" } @{$settings{$key}};
+}
+contains('CONFIG_WEB_ROOTS', $_) for ('data/www/site/public', 'opt/site root', 'custom/site');
+die unless @{$settings{CONFIG_WEB_ROOTS}} == 3;
+contains('UPLOAD_ROOTS', 'data/www/site/public/uploads');
+contains('COMMON_WEB_ROOTS', $_) for ('data/www/other-site', 'opt/www/another-site');
+die unless @{$settings{WEB_ROOTS}} == 5;
+contains('QUICK_APP_PATHS', 'etc/nginx');
+PERL
 )
-(
-    # shellcheck source=/dev/null
-    source "$DISCOVERED"
-    (( ${#ALLOWED_SSH_IPS[@]} == 0 ))
-    (( ${#ALLOWED_REMOTE_IPS[@]} == 0 ))
-    (( ${#EXCLUDE_PATHS[@]} == 0 ))
-)
-CONFIG=$FIXTURE/security.conf
+perl - "$DISCOVERED" <<'PERL'
+require './security-check.sh';
+load_config($ARGV[0]);
+die if list(qw(ALLOWED_SSH_IPS ALLOWED_REMOTE_IPS EXCLUDE_PATHS));
+PERL
+CONFIG=$FIXTURE/security.ini
 STATE=$FIXTURE/state
 LOG=$FIXTURE/log
 mkdir -m 700 "$STATE" "$STATE/candidates" "$LOG" "$FIXTURE/quick" "$FIXTURE/full" "$FIXTURE/web"
@@ -103,32 +199,36 @@ printf 'original\n' > "$FIXTURE/quick/authorized keys"
 printf 'original\n' > "$FIXTURE/full/config"
 printf 'ignored\n' > "$FIXTURE/web/cache/ignore.php"
 printf 'safe\n' > "$FIXTURE/web/index.php"
+printf 'comma\n' > "$FIXTURE/full/a,b"
 printf 'special\n' > "$FIXTURE/full/"$'line\nbreak'
 ln -s /nonexistent "$FIXTURE/full/link"
 printf 'tcp LISTEN 0 128 127.0.0.1:22 0.0.0.0:*\n' > "$FIXTURE/ss"
 cat > "$CONFIG" <<CONF
-QUICK_PATHS=("$FIXTURE/quick")
-FULL_PATHS=("$FIXTURE/full")
-SUID_ROOTS=("$FIXTURE/full")
-APP_PATHS=()
-WEB_ROOTS=("$FIXTURE/web")
-WEB_CONFIG_PATHS=()
+[security-check]
+QUICK_PATHS=$FIXTURE/quick
+FULL_PATHS=$FIXTURE/full
+SUID_ROOTS=$FIXTURE/full
+APP_PATHS=
+WEB_ROOTS=$FIXTURE/web
+WEB_CONFIG_PATHS=
 APACHE_AUTO_LOGS=0
-EXCLUDE_PATHS=("$FIXTURE/web/cache" "$FIXTURE/web/uploads")
-UPLOAD_ROOTS=("$FIXTURE/web/uploads")
-WEB_CODE_ROOTS=("$FIXTURE/code")
-WEB_SERVICE_USERS=()
-APACHE_LOG_DIRS=("$FIXTURE/apache")
-APACHE_VHOST_DIRS=("$FIXTURE/vhosts")
-APACHE_DEFAULT_LOG_DIR="$FIXTURE/apache"
-APACHE_LOGS=("$FIXTURE/apache/access.log")
+EXCLUDE_PATHS=$FIXTURE/web/cache
+EXCLUDE_PATHS=$FIXTURE/web/uploads
+UPLOAD_ROOTS=$FIXTURE/web/uploads
+WEB_CODE_ROOTS=$FIXTURE/code
+WEB_SERVICE_USERS=
+APACHE_LOG_DIRS=$FIXTURE/apache
+APACHE_VHOST_DIRS=$FIXTURE/vhosts
+APACHE_DEFAULT_LOG_DIR=$FIXTURE/apache
+APACHE_LOGS=$FIXTURE/apache/access.log
 APACHE_5XX_THRESHOLD=2
 CHECK_OUTBOUND=1
 OUTBOUND_MODE=likely-outbound
-ALLOWED_REMOTE_IPS=(192.0.2.10 2001:db8::10)
+ALLOWED_REMOTE_IPS=192.0.2.10
+ALLOWED_REMOTE_IPS=2001:db8::10
 
-SSH_UNITS=()
-GITEA_UNITS=()
+SSH_UNITS=
+GITEA_UNITS=
 CHECK_TEMP=0
 CHECK_DPKG=0
 CHECK_UPDATES=0
@@ -137,20 +237,37 @@ CONF
 chmod 600 "$CONFIG"
 # Mock unstable host-dependent inventory, keep real manifest hashing,
 # filesystem traversal, config, baseline, log, lock and scanning code.
-ss() { if [[ $* == *established* ]]; then cat "$FIXTURE/established"; else cat "$FIXTURE/ss"; fi; }
-ssh_home_paths() { :; }
-processes() { :; }
-accounts() { :; }
+cat > "$FIXTURE/run.pl" <<'PERL'
+require './security-check.sh';
+my $fixture = shift;
+$CONFIG = "$fixture/security.ini";
+$STATE = "$fixture/state";
+$LOG = "$fixture/log";
+*home_paths = sub { () };
+*accounts = *processes = sub {};
+$ENV{PATH} = "$fixture/bin:$ENV{PATH}";
+exit execute(@ARGV);
+PERL
+cat > "$FIXTURE/bin/ss" <<'MOCK'
+#!/bin/bash
+name=ss
+[[ $* == *established* ]] && name=established
+cat -- "${0%/*}/../$name"
+MOCK
+chmod 700 "$FIXTURE/bin/ss"
 run() {
     local expected=$1 actual=0
     shift
-    # Disable errexit: production script explicitly handles nonzero statuses.
-    (set +e; main "$@") > "$FIXTURE/result" 2>&1 || actual=$?
+    perl "$FIXTURE/run.pl" "$FIXTURE" "$@" > "$FIXTURE/result" 2>&1 || actual=$?
     if [[ $actual != "$expected" ]]; then
         cat "$FIXTURE/result"; echo "FAIL: $* expected=$expected actual=$actual"; exit 1
     fi
 }
 has() { grep -Fq -- "$1" "$FIXTURE/result" || { cat "$FIXTURE/result"; echo "FAIL: expected $1"; exit 1; }; }
+(
+    flock -n 9
+    run 75 --quick
+) 9>"$STATE/lock"
 run 2 --quick
 has 'No approved baseline'
 run 0 --candidate
@@ -160,6 +277,8 @@ digest=$(awk '/^SHA256:/ {print $2}' "$FIXTURE/result")
 [[ ! -e $STATE/current ]]
 run 0 --review "$id"
 has 'quick.tsv'
+has 'a\,b'
+has "line\n"
 run 2 --approve "$id" "$(printf '%064d' 0)"
 has 'Digest mismatch'
 run 0 --approve "$id" "$digest"
@@ -243,7 +362,7 @@ printf 'tamper\n' >> "$STATE/candidates/$id/ports.tsv"
 run 2 --quick
 has 'Approved baseline invalid'
 # An incomplete inventory should never result in a candidate.
-ss() { return 1; }
+mv "$FIXTURE/ss" "$FIXTURE/ss.off"
 run 2 --candidate
 has 'Incomplete candidate'
 # Insecure config rejected.

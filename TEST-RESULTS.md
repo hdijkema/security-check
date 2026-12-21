@@ -3,7 +3,8 @@
 Uitgevoerd in een Debian 13 (trixie) geïsoleerde werkomgeving
 op 21 december 2026.
 
-- Bash parsing: security-check.sh, configure.sh, update.sh, install.sh, test.sh en security.conf.
+- Perl syntax checks passed for security-check.sh, configure.sh, install.pl
+  and update.pl. Bash syntax passed for test.sh. The scanner accepted security.ini.
 - Functionaliteit: test.sh via unshare -Ur (tijdelijke testdirectory,
   geen echte host-root, geen wijziging productieconfig).
   - Geen approved baseline: check exit 2.
@@ -22,10 +23,9 @@ op 21 december 2026.
   - Configurator: synthetische Apache/nginx-documentroots, enabled-configsymlink,
     paden met spaties, dubbele documentroots, uploadmap en aanvullende
     /opt/www- en /data/www-locaties getest.
-  - Updatescript: helpinterface en Bash-syntax; geen live installatie/update
-    uitgevoerd in de geïsoleerde test.
-  - Updatescript: bestandvergelijking bij dezelfde versie, ontbrekend bestand
-    en versievergelijking met 1.2.1 getest.
+  - Fixture tests passed for a fresh installation, overwrite protection,
+    version comparison, dry run, downgrade refusal, scan locking, rollback
+    after a simulated audit failure and preservation of local settings.
   - Pakketupdate- en CVE-controles zijn in de geïsoleerde functionaliteitstest
     uitgeschakeld; geen echte APT-repositories, debsecan-feed of Ubuntu Pro API
     bevraagd.
@@ -38,14 +38,11 @@ op 21 december 2026.
   - 1.1: PHP-tag in .jpg, scriptnaam, .user.ini en symlink gemeld ondanks
     baseline-exclusion van de uploadroot; gewone upload ongemoeid.
   - 1.1: world-writable productiecode gemeld.
-- systemd-analyze calendar: beide timers geparset.
-- systemd-analyze verify: beide services en timers, met tijdelijke kopieën en
-  ExecStart aangepast naar het bestaande testscriptpad (geen live systemd
-  gestart of geïnstalleerd).
+- Both cron entries in INSTALL.md passed `crontab -n`. No jobs were installed.
 
 Beperkingen: socketinventaris en hostafhankelijke proces/accountchecks zijn
 gemockt in functionaliteitstest; geen echte SSH/Gitea/Apache logs, live MTA,
-productietimer, dpkg-scan of installatie op een productieserver getest. ShellCheck was
+cron-job, dpkg-scan of installatie op een productieserver getest. ShellCheck was
 niet geïnstalleerd. Geen formele security-audit of penetratietest.
 Ubuntu/Mint compatibiliteit gebaseerd op de gebruikte GNU/Bash/systemd
 interfaces, niet afzonderlijk op die distributies getest.
