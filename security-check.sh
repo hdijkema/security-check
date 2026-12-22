@@ -296,11 +296,61 @@ sub read_config {
     load_config($CONFIG);
 }
 
+# A desktop FUSE mount can deny stat even to root. With -xdev its
+# contents are outside the parent filesystem's privileged-file inventory.
+sub mountinfo_handle {
+    open my $fh, '<', '/proc/self/mountinfo' or return;
+    return $fh;
+}
+
+sub desktop_mounts {
+    my $fh = mountinfo_handle() or return {};
+    my (%seen, %mounts);
+    while (<$fh>) {
+        my ($id, $path, $type) = /^([0-9]+) \S+ \S+ \S+ (\S+) .*? - (\S+) /;
+        next unless defined $type;
+        $path =~ s/\\(040|011|012|134)/chr(oct($1))/ge;
+        # Reject stacked mounts and paths requiring complex diagnostic quoting.
+        next unless $path =~ m{\A/[a-zA-Z0-9_./ +@-]+/\.cache/(?:doc|gvfs)\z};
+        if ($seen{$path}++) { delete $mounts{$path}; next }
+        next unless ($type eq 'fuse.portal' && $path =~ m{/doc\z})
+                 || ($type eq 'fuse.gvfsd-fuse' && $path =~ m{/gvfs\z});
+        $mounts{$path} = "$id $type";
+    }
+    return $fh->error ? {} : \%mounts;
+}
+
+sub desktop_denials {
+    my ($root, $before, $diagnostics) = @_;
+    my $after = desktop_mounts();
+    my %expected;
+    my $prefix = $root eq '/' ? '/' : "$root/";
+    for my $path (keys %$before) {
+        next unless index($path, $prefix) == 0 && ($after->{$path} // '') eq $before->{$path};
+        $expected{"find: '$path': Permission denied"} = $path;
+    }
+    my @lines = split /\n/, $diagnostics, -1;
+    return 0 unless @lines && pop(@lines) eq '' && @lines;
+    for (@lines) { return 0 unless exists $expected{$_} }
+    for (@lines) {
+        my $path = $expected{$_};
+        note("SUID/SGID: separate desktop mount denied access (-xdev): " . quoted($path) . " mount=$before->{$path}");
+    }
+    return 1;
+}
+
 sub traverse {
     my ($root, $label, $callback, @filters) = @_;
     my $out = "$work/paths";
-    return error("Incomplete $label: " . quoted($root))
-        if run($out, 'timeout', $cfg{SCAN_TIMEOUT}, 'find', '-P', $root, '-xdev', @filters, '-print0');
+    my $before = $label eq 'SUID/SGID search' ? desktop_mounts() : undef;
+    my $rc = run($out, 'timeout', $cfg{SCAN_TIMEOUT}, 'find', '-P', $root, '-xdev', @filters, '-print0');
+    if ($rc) {
+        my $diagnostics = -f "$out.err" ? contents("$out.err") : '';
+        unless ($rc == 1 && $before && desktop_denials($root, $before, $diagnostics)) {
+            my $detail = length($diagnostics) ? ' ' . quoted(substr($diagnostics, 0, 2048)) : '';
+            return error("Incomplete $label: " . quoted($root) . " (exit $rc)$detail");
+        }
+    }
     my $fh = input($out);
     while (1) {
         my $path = do { local $/ = "\0"; <$fh> };
@@ -444,23 +494,64 @@ sub baseline {
     return $dir;
 }
 
+# Only ordinary data files in runtime directories can be informational.
+# Keep the manifest and candidate review complete, including these rows.
+my %routine_rows;
+sub routine_data {
+    my ($path, $entry) = @_;
+    return 0 unless $path =~ m{\A/[a-zA-Z0-9_./+@%-]+\z};
+    return 0 if $entry->{'-'} && $entry->{'+'} && $entry->{'-'} ne $entry->{'+'};
+    my ($type, $mode) = split /\|/, ($entry->{'+'} // $entry->{'-'});
+    return 0 unless $type =~ /^regular (?:empty )?file$/ && !(oct($mode) & 07113);
+    return 0 unless $path =~ m{/(?:[a-zA-Z0-9_-]+|[^/]+\.(?:log(?:\.\d+)?|txt|json|cache|css|png|jpe?g|woff2?))\z}i;
+    return 1 unless $entry->{'+'};
+    sysopen my $fh, $path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK or return 0;
+    return 0 unless -f $fh;
+    my $sample;
+    return 0 unless defined read($fh, $sample, 65536);
+    return 0 if $sample =~ /<\?(?:php|=)|\A(?:#!|MZ|\x7fELF|\xca\xfe\xba\xbe)/i;
+    return 1;
+}
+
 sub directory_changes {
     my ($name, $rows) = @_;
     my %dirs;
-    for my $path (keys %$rows) {
+    for my $path (sort keys %$rows) {
         my $entry = $rows->{$path};
         my $action = $entry->{'-'} && $entry->{'+'} ? 'modified' : $entry->{'-'} ? 'removed' : 'added';
-        my $category = $path =~ m{(?:^|/)(?:etc|config)(?:/|$)|\.(?:conf|ini|cfg|service)$} ? 'configuration'
-                     : $path =~ m{/(?:bin|sbin|libexec|lib\d*)/} || $name eq 'privileged.tsv' ? 'binaries'
-                     : $path =~ m{/(?:tmp|run|cache|logs?|sessions?)/} ? 'volatile' : 'data';
-        my $dir = $path;
-        $dir =~ s{/[^/]+$}{};
-        ++$dirs{"$category " . ($dir || '/')}{$action};
+        my ($dir, $file) = $path =~ m{^(.*)/([^/]*)$};
+        $dir ||= '/';
+        my $runtime = $path =~ m{/(?:data/(?:cache|logs)|tmp/assets)/|^/var/(?:cache|log)/};
+        my $category = $name eq 'privileged.tsv' ? 'privileged files'
+                     : $path =~ m{(?:^|/)(?:etc|config)(?:/|$)|\.(?:conf|ini|cfg|service)$} ? 'configuration'
+                     : $runtime ? 'runtime data'
+                     : $path =~ m{/(?:bin|sbin|libexec|lib\d*)/} ? 'programs' : 'files';
+        my $routine = $category eq 'runtime data' && routine_data($path, $entry);
+        my ($type, $mode) = split /\|/, ($entry->{'+'} // '');
+        my $critical = $name eq 'privileged.tsv' || ($action eq 'added' && $type =~ /^regular /
+            && (oct($mode) & 0111) && ($runtime || $path =~ m{/(?:upload|uploads|tmp)/}));
+        my $level = $critical ? 'critical' : $routine ? 'info' : 'warn';
+        my $group = $dirs{$level}{"$category in $dir"} //= {};
+        push @{$group->{$action}}, $file;
+        $routine_rows{$path} = 1 if $routine;
     }
-    for my $key (sort keys %dirs) {
-        note("Integrity $name $key " . join(' ', map { "$_=" . ($dirs{$key}{$_} // 0) } qw(added removed modified)));
+    for my $level (qw(critical warn info)) {
+        for my $key (sort keys %{$dirs{$level}}) {
+            my @parts;
+            for my $action (qw(added removed modified)) {
+                my $files = $dirs{$level}{$key}{$action} or next;
+                my $count = @$files;
+                my $examples = join(', ', @$files[0 .. ($count > 3 ? 2 : $count - 1)]);
+                $examples .= ', ...' if $count > 3;
+                push @parts, "$count $action ($examples)";
+            }
+            my $msg = "Integrity: $key - " . join('; ', @parts);
+            if ($level eq 'info') { note($msg) }
+            else { finding(($level eq 'critical' ? 'CRITICAL ' : '') . $msg) }
+        }
     }
 }
+
 
 sub compare {
     my ($old, $new, $name, $diff) = @_;
@@ -468,7 +559,9 @@ sub compare {
                  "$old/$name", "$new/$name");
     if (!$rc) { note("$name unchanged") }
     elsif ($rc == 1) {
-        finding("$name differs (added +, removed -)");
+        if (!$diff) { finding("$name differs (added +, removed -)") }
+        elsif ($name eq 'ports.tsv') { finding('Integrity: listening network ports changed') }
+        elsif ($name eq 'accounts.tsv') { finding('Integrity: user accounts or groups changed') }
         my $fh = input("$work/diff");
         my %paths;
         while (<$fh>) {
@@ -478,7 +571,7 @@ sub compare {
             next unless $name =~ /^(quick|full|privileged)\.tsv$/ && /^([+-])([^\t]+)\t([^\t\n]+)/;
             my ($side, $path, $meta) = ($1, $2, $3);
             next if $meta eq 'MISSING';
-            $paths{$path}{$side} = 1;
+            $paths{$path}{$side} = $meta;
         }
         directory_changes($name, \%paths) if %paths;
     } else { error("Comparison failed: $name") }
@@ -826,8 +919,8 @@ sub apache_logs {
             next;
         }
         my $fh = input("$work/tail");
-        my $failed = 0;
-        my %samples;
+        my ($failed, $total) = (0, 0);
+        my (%samples, %counts);
         while (<$fh>) {
             next unless /^[^"]*\[[^\]]+\]\s*"((?:[^"\\]|\\.)*)"\s+(\d{3})(?:\s|$)/;
             my ($request, $status) = ($1, $2);
@@ -836,18 +929,35 @@ sub apache_logs {
             my ($method, $target) = ($1, $2);
             next unless $target =~ /($probe)/;
             my $pattern = $1;
-            my $group = $status =~ /^2/ ? 'success' : 'probe';
-            my $entry = $samples{$group} //= { count => 0, examples => {} };
-            ++$entry->{count};
-            # Retain only the matched route fragment, never credentials or query values.
-            $entry->{examples}{"$method $pattern ($status)"} = 1 if keys %{$entry->{examples}} < 3;
+            my $group = $status =~ /^2/ ? '2xx' : $status =~ /^5/ ? '5xx'
+                      : $status =~ /^3/ ? 'redirects' : $status =~ /^(400|403|404)$/ ? 'rejected' : 'other';
+            ++$total;
+            ++$counts{$group};
+            # Never include credentials or query values in examples.
+            my $examples = $samples{$group} //= {};
+            $examples->{"$method $pattern ($status)"} = 1 if keys %$examples < 3;
         }
-        for my $group (qw(success probe)) {
-            my $entry = $samples{$group} or next;
-            my $kind = $group eq 'success' ? 'suspicious request(s) with 2xx status (not proof of exploitation)'
-                                           : 'probe-pattern requests without 2xx';
-            finding("Apache: $entry->{count} $kind in $label examples=" . join(', ', sort keys %{$entry->{examples}}));
+        for my $group (qw(2xx 5xx other)) {
+            next unless $counts{$group};
+            my $kind = $group eq 'other' ? 'other status codes' : "$group status";
+            finding("Apache: $counts{$group} suspicious request(s) with $kind in $label examples=" .
+                join(', ', sort keys %{$samples{$group}}));
         }
+        if ($total) {
+            my $summary = join(', ', map { "$_=" . ($counts{$_} // 0) } qw(rejected redirects 2xx 5xx other));
+            note("Apache probes: $label - $total matched ($summary)");
+            for my $group (qw(rejected redirects)) {
+                note("Apache $group examples: $label " . join(', ', sort keys %{$samples{$group}})) if $counts{$group};
+            }
+        }
+        my $state = "$STATE/apache-probes-" . sha256_hex("$path\0$cfg{LOG_TAIL_LINES}");
+        if (-f $state && contents($state) =~ /\A(\d+)\n\z/) {
+            my $previous = $1;
+            finding("Apache: probe count rose from $previous to $total in the log tail: $label")
+                if $total >= $previous + 50 && $total >= 3 * $previous;
+        }
+        write_file("$work/probes", "$total\n");
+        rename "$work/probes", $state or fail('Cannot save Apache probe count');
         finding("Apache: $failed HTTP 5xx responses in log tail: $label") if $failed >= $cfg{APACHE_5XX_THRESHOLD};
         $scanned{$path} = 1;
         note("Apache log checked: $label");
@@ -1577,7 +1687,7 @@ sub concise_report {
     my (%installers, %checks, %vendor, %cves, %login, %uploads, @actions);
     my $fh = input($path);
     my ($header, $totals, $diff, $root, %rows, %counts, %limits, %hidden);
-    my @sections = ('Critical', 'Errors', 'Security updates', 'Integrity', 'Access', 'Uploads', 'Other', 'Coverage');
+    my @sections = ('Critical', 'Errors', 'Security updates', 'Integrity', 'Access', 'Web activity', 'Uploads', 'Other', 'Coverage');
     while (<$fh>) {
         chomp;
         if (/^INFO  security-check /) { $header = $_; next }
@@ -1597,13 +1707,13 @@ sub concise_report {
         if (/^(?:INFO|WARN)  SSH accepted login: user=(\S+) ip=\S+ count=(\d+)/) {
             $login{$1} += $2;
         }
-        ++$checks{integrity} if /^WARN  (?:\w+\.tsv differs|Configuration differs)/;
+        ++$checks{integrity} if /^WARN  (?:(?:CRITICAL )?Integrity:|Configuration differs)/;
         ++$checks{archive} if /^WARN  Archive inspection incomplete/;
         ++$checks{exec} if /^WARN  (?:Executable content|Embedded executable)/;
         ++$checks{polyglot} if /^WARN  Suspicious .* polyglot/;
         ++$checks{shell} if /^WARN  Possible PHP webshell/;
         ++$checks{access} if /^WARN  SSH accepted login/;
-        ++$checks{apache} if /^WARN  Apache: .*with 2xx/;
+        ++$checks{apache} if /^WARN  Apache: /;
         ++$checks{errors} if /^ERROR /;
         if (/^WARN  (?:Script-like filename in upload tree|PHP opening tag in upload content \(any extension\)): (.+)/) {
             my $file = $1;
@@ -1616,12 +1726,13 @@ sub concise_report {
             }
             $uploads{$file} = 1 unless $file =~ /!/;
         }
-        next unless /^(?:WARN  |ERROR |INFO  (?:Integrity |Upload formats:|SSH accepted|Apache log checked:|Debian CVEs:|Additional KEV|Additional CVE|CVE resolved:|Verified upload path))/;
+        next unless /^(?:WARN  |ERROR |INFO  (?:Integrity:|Apache probes:|Upload formats:|SSH accepted|Apache log checked:|Debian CVEs:|Additional KEV|Additional CVE|CVE resolved:|Verified upload path))/;
         my $section = /^INFO  Additional KEV/ || /^WARN  (?:VULNERABLE|UNVERIFIED) \S+ source=\S+ urgency=\S+ KEV=yes/ ? 'Critical'
                     : /^ERROR / ? 'Errors'
-                    : /^WARN  (?:Possible PHP webshell|Embedded executable|Executable content|Suspicious .* polyglot|Unexpected UID 0|\/etc\/ld.so.preload|privileged.tsv differs|Upload exception hash mismatch)/ ? 'Critical'
+                    : /^WARN  (?:CRITICAL |Possible PHP webshell|Embedded executable|Executable content|Suspicious .* polyglot|Unexpected UID 0|\/etc\/ld.so.preload|privileged.tsv differs|Upload exception hash mismatch)/ ? 'Critical'
                     : /^(?:INFO|WARN)  (?:Debian CVEs:|Additional CVE|CVE resolved:|UNVERIFIED|VULNERABLE|\d+ pending package action)/ ? 'Security updates'
-                    : /^(?:INFO|WARN)  (?:Integrity |\w+\.tsv differs|Configuration differs)/ ? 'Integrity'
+                    : /^(?:INFO|WARN)  (?:Integrity:|Configuration differs)/ ? 'Integrity'
+                    : /^INFO  Apache probes:/ ? 'Web activity'
                     : /^WARN  (?:SSH|Apache|Gitea|Established TCP)/ ? 'Access'
                     : /^INFO  / ? 'Coverage'
                     : defined $root ? 'Uploads' : 'Other';
@@ -1662,7 +1773,7 @@ sub concise_report {
     push @actions, "Check uploads for executables, scripts or mixed formats ($suspect signals). Verify files before opening them." if $suspect;
     push @actions, "Confirm that SSH access as www-data was expected (logins: $login{'www-data'})." if $login{'www-data'};
     push @actions, "Check SSH logins from outside the allowlist." if $checks{access};
-    push @actions, "Review suspicious HTTP requests that returned 2xx." if $checks{apache};
+    push @actions, "Review flagged HTTP responses and unusual probe activity in the access logs." if $checks{apache};
     push @actions, "Review changes against the approved baseline before accepting them." if $checks{integrity};
     push @actions, "Review $cves{KEV} known exploited vulnerability records first." if $cves{KEV};
     if ($cves{VULNERABLE} || $cves{UNVERIFIED}) {
@@ -1681,9 +1792,10 @@ sub concise_report {
         unshift @{$rows{'Security updates'}}, ['', 'Check vendor advisories: ' .
             join(', ', map { "$_ ($vendor{$_})" } @top) . $more];
     }
-    my %budget = ('Security updates' => 16, Integrity => 10, Access => 7, Uploads => 8, Other => 6, Coverage => 6);
+    my %budget = ('Security updates' => 16, Integrity => 10, Access => 7, 'Web activity' => 8, Uploads => 8, Other => 6, Coverage => 6);
     for my $section (@sections) {
         my $rows = $rows{$section} or next;
+        @$rows = sort { ($a->[1] =~ /^INFO/ ? 1 : 0) <=> ($b->[1] =~ /^INFO/ ? 1 : 0) } @$rows if $section eq 'Integrity';
         my $title = $section eq 'Critical' ? 'Inspect first' : $section;
         push @out, '', "[$title]";
         for my $row (@$rows) {
@@ -1823,6 +1935,7 @@ sub notify_mail {
     while (<$fh>) {
         if (/^INFO  CVE snapshot ([a-f0-9]{64})$/) { $sha->add($1); $cve = 1; next }
         next unless /^(?:(?:WARN|ERROR|SUMMARY) |[+-][^+-])/;
+        next if /^[+-]([^\t]+)\t/ && $routine_rows{$1};
         # The snapshot covers CVE findings, including those summarized on later scans.
         unless (/^WARN  (?:Debian CVEs:|(?:UPDATE|UNVERIFIED|VULNERABLE) (?:CVE|TEMP)-)/ || ($cve && /^SUMMARY /)) {
             $sha->add($_);

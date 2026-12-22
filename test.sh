@@ -304,6 +304,8 @@ STATE=$FIXTURE/state
 LOG=$FIXTURE/log
 mkdir -m 700 "$STATE" "$STATE/candidates" "$LOG" "$FIXTURE/quick" "$FIXTURE/full" "$FIXTURE/web"
 mkdir "$FIXTURE/web/cache" "$FIXTURE/web/uploads" "$FIXTURE/code" "$FIXTURE/apache" "$FIXTURE/vhosts"
+mkdir -p "$FIXTURE/full/data/cache" "$FIXTURE/full/data/logs"
+printf 'original\n' > "$FIXTURE/full/data/logs/site.log"
 chmod 755 "$FIXTURE/code"
 printf "code fixture\n" > "$FIXTURE/code/app.php"
 chmod 644 "$FIXTURE/code/app.php"
@@ -359,6 +361,7 @@ require './security-check.sh';
 my $parent_check = \&safe_report_parent;
 *safe_report_parent = sub { $_[0] eq '/tmp' && -k '/tmp' || $parent_check->(@_) };
 my $fixture = shift;
+*mountinfo_handle = sub { -f "$fixture/mountinfo" ? input("$fixture/mountinfo") : undef };
 $CONFIG = "$fixture/security.ini";
 $STATE = "$fixture/state";
 $LOG = "$fixture/log";
@@ -391,6 +394,40 @@ has() { grep -Fq -- "$1" "$FIXTURE/result" || { cat "$FIXTURE/result"; echo "FAI
     flock -n 9
     run 75 --quick
 ) 9>"$STATE/lock"
+# Only stable desktop mount denials may be tolerated during -xdev SUID scans.
+mounts=$FIXTURE/mountinfo
+desktop=$FIXTURE/full/home/hans/.cache
+cat > "$mounts" <<MOUNTS
+71 40 0:80 / $desktop/doc rw,nosuid - fuse.portal portal rw
+72 40 0:81 / $desktop/gvfs rw,nosuid - fuse.gvfsd-fuse gvfsd-fuse rw
+MOUNTS
+cat > "$FIXTURE/bin/find" <<'MOCK'
+#!/bin/bash
+/usr/bin/find "$@" || exit $?
+if [[ $* == *'-perm /6000'* ]]; then
+    printf "find: '%s/home/hans/.cache/%s': Permission denied\n" "$2" doc "$2" gvfs >&2
+    exit 1
+fi
+MOCK
+chmod 700 "$FIXTURE/bin/find"
+touch "$FIXTURE/full/privileged"
+chmod 4755 "$FIXTURE/full/privileged"
+run 0 --candidate
+has 'separate desktop mount denied access'
+has 'fuse.portal'
+has 'fuse.gvfsd-fuse'
+fuseid=$(awk '/^Candidate:/ {print $2}' "$FIXTURE/result")
+grep -Fq "$FIXTURE/full/privileged" "$STATE/candidates/$fuseid/privileged.tsv"
+sed -i 's/fuse.portal/ext4/' "$mounts"
+run 2 --candidate
+has 'Incomplete SUID/SGID search'
+has 'Permission denied'
+has 'exit 1'
+has 'Incomplete candidate'
+mv "$FIXTURE/bin/find" "$FIXTURE/find.off"
+mv "$FIXTURE/full/privileged" "$FIXTURE/privileged"
+mv "$mounts" "$FIXTURE/mountinfo.off"
+echo 'PASS: desktop FUSE denials, preserved privileged files and mixed errors'
 run 2 --quick
 has 'No approved baseline'
 cp "$CONFIG" "$FIXTURE/no-mail.ini"
@@ -421,6 +458,40 @@ run 0 --status
 has "Approved: $id"
 run 0 --quick
 run 0 --full
+# Benign log and cache changes remain in the full diff and return success.
+printf 'ordinary data\n' > "$FIXTURE/full/data/cache/item"
+printf 'rotation\n' > "$FIXTURE/full/data/logs/site.log"
+cat > "$FIXTURE/apache/access.log" <<'LOGS'
+192.0.2.2 - - [now] "GET /.env HTTP/1.1" 403 0
+192.0.2.2 - - [now] "GET /.git/config HTTP/1.1" 404 0
+192.0.2.2 - - [now] "GET /cgi-bin/ HTTP/1.1" 400 0
+192.0.2.2 - - [now] "GET /wp-admin/ HTTP/1.1" 302 0
+LOGS
+run 0 --full
+has "INFO  Integrity: runtime data in $FIXTURE/full/data/cache - 1 added (item)"
+has "INFO  Integrity: runtime data in $FIXTURE/full/data/logs - 1 modified (site.log)"
+has '4 matched (rejected=3, redirects=1, 2xx=0, 5xx=0'
+grep -q 'site.log' "$STATE/latest-full.diff"
+if grep -Fq 'full.tsv differs' "$FIXTURE/result"; then exit 1; fi
+printf '192.0.2.2 - - [now] "GET /.env HTTP/1.1" 503 0\n' >> "$FIXTURE/apache/access.log"
+run 1 --quick
+has '1 suspicious request(s) with 5xx status'
+for n in {1..60}; do echo '192.0.2.2 - - [now] "GET /.env HTTP/1.1" 404 0'; done > "$FIXTURE/apache/access.log"
+run 1 --quick
+has 'probe count rose from 5 to 60'
+run 0 --quick
+: > "$FIXTURE/apache/access.log"
+chmod 755 "$FIXTURE/full/data/cache/item"
+chmod 666 "$FIXTURE/full/data/logs/site.log"
+printf '<?php /* fixture */' > "$FIXTURE/full/data/cache/other"
+run 1 --full
+has "CRITICAL Integrity: runtime data in $FIXTURE/full/data/cache - 1 added (item)"
+has "WARN  Integrity: runtime data in $FIXTURE/full/data/logs"
+has "WARN  Integrity: runtime data in $FIXTURE/full/data/cache - 1 added (other)"
+mv "$FIXTURE/full/data/cache/"{item,other} "$FIXTURE/"
+chmod 600 "$FIXTURE/full/data/logs/site.log"
+printf 'original\n' > "$FIXTURE/full/data/logs/site.log"
+echo 'PASS: routine runtime changes, executable and metadata alerts, Apache status groups and probe spikes'
 # Accept one application group without approving any integrity changes.
 cp "$STATE/current" "$FIXTURE/pointer"
 ext="$FIXTURE/web/uploads/extensions"
@@ -745,8 +816,8 @@ has 'Server/runtime control file in upload tree'
 has 'Symlink in upload tree'
 has 'suspicious request(s) with 2xx status'
 has '2 HTTP 5xx responses'
-has '1 probe-pattern requests without 2xx'
-has 'GET /.git/ (403)'
+has '2 matched (rejected=1, redirects=0, 2xx=1, 5xx=0'
+grep -Fq 'GET /.git/ (403)' "$LOG/audit.log"
 has '1 suspicious request(s) with 2xx'
 has 'GET /.env (200)'
 has 'OOXML=1'
@@ -783,16 +854,15 @@ chmod 4755 "$FIXTURE/full/setuid"
 # A string for regex testing only, not executed or made executable.
 printf '%s\n' '<?php /* eval(base64_decode( */ ?>' > "$FIXTURE/web/suspect.php"
 run 1 --quick
-has 'quick.tsv differs'
-has 'ports.tsv differs'
-has "configuration $FIXTURE/quick added=1 removed=1 modified=0"
-has "binaries $FIXTURE/quick/bin added=1"
-has "volatile $FIXTURE/quick/cache added=1"
-has 'modified=1'
+has 'Integrity: listening network ports changed'
+has "configuration in $FIXTURE/quick - 1 added (replacement.ini); 1 removed (obsolete.ini)"
+has "programs in $FIXTURE/quick/bin - 1 added (program)"
+has "files in $FIXTURE/quick/cache - 1 added (item)"
+has '1 modified (authorized'
 grep -Fq 'obsolete.ini' "$STATE/latest-quick.diff"
-if grep -Fq 'obsolete.ini' "$FIXTURE/result"; then exit 1; fi
+if grep -Fq 'quick.tsv differs' "$FIXTURE/result"; then exit 1; fi
 run 1 --full
-has 'privileged.tsv differs'
+has 'CRITICAL Integrity: privileged files'
 has 'Possible PHP webshell pattern'
 [[ $(wc -l < "$FIXTURE/result") -lt 65 ]]
 [[ -f $FIXTURE/web/suspect.php && -f $FIXTURE/full/setuid ]]

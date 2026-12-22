@@ -380,10 +380,22 @@ come first. Other sections show a limited number of examples and indicate
 when additional groups are available. The private audit log contains the
 full report, including individual paths, CVE details and unified diffs.
 
-File changes are counted by manifest and directory. Path-based labels
-distinguish configuration, binaries, volatile paths and other data. A change
-to metadata or content counts as a modification. A rename appears as a
-removal and an addition. A volatile label never excludes a change from review.
+Each scan builds fresh inventories and compares their contents with the
+approved baseline. Regenerating an inventory alone does not count as a
+change. An unresolved difference can appear on every subsequent scan.
+The summary groups added, removed and modified entries by directory,
+showing up to three filenames per action. A rename counts as a removal
+and an addition. A modification can affect content, ownership or mode.
+
+Ordinary log and cache files under `data/cache/`, `data/logs/`, `tmp/assets/`,
+`/var/cache/` and `/var/log/` can produce `INFO` when only their contents
+change or they appear or disappear. This applies to simple data filenames
+and recognized log, data and static asset suffixes. The scanner checks the
+first 64 KiB of present files for script and executable signatures. Changes
+to permissions or ownership, symlinks, configuration and script files still
+require review. New executable files in temporary, runtime or upload paths
+and changes to the privileged inventory get priority under **Inspect first**.
+Every change remains in the diff and candidate review.
 
 The latest comparison for each mode also has a separate root-only diff.
 A clean comparison replaces the corresponding file with an empty diff.
@@ -469,7 +481,13 @@ creation, deletion and modification appear in the baseline diff.
 
 The SUID/SGID check records paths and metadata on each configured filesystem.
 The contents of those files are hashed when they also fall within an
-integrity manifest root.
+integrity manifest root. During this check only, `find -xdev` may report
+permission denied for a desktop mount at `.cache/doc` (`fuse.portal`) or
+`.cache/gvfs` (`fuse.gvfsd-fuse`). The scanner records these as informational
+when the exact mount and ID are present before and after the search and no
+other error occurred. Ordinary directories with the same names remain
+covered. Other search failures block candidate creation and include the
+exit code and diagnostic text.
 
 ### Accounts, SSH and network activity
 
@@ -544,13 +562,26 @@ match the actual Apache log directory when using `${APACHE_LOG_DIR}` paths.
 Relative paths, piped logs, arbitrary variables and custom includes need
 manual review.
 
-Apache common/combined access-log formats enable additional reporting of
-suspicious requests with a 2xx response and excessive 5xx responses. The
-scanner groups other probes separately and shows up to three examples per
-group with the method, matched fragment and status. Query values and full
-URLs are omitted. The default 5xx threshold is 50 per log tail. These patterns indicate activity to
-investigate and can also occur during legitimate requests or application
-errors. See the [Apache log documentation](https://httpd.apache.org/docs/current/en/logs.html#virtualhost).
+For Apache common/combined access logs the Web activity section groups
+probe patterns by log and response status. Counts cover the last
+`LOG_TAIL_LINES` lines per log. Successive scans may include the same requests.
+
+| Response to a suspicious request | Report |
+|---|---|
+| 400, 403, 404 | Informational count of rejected requests |
+| 3xx | Informational count, reported separately from rejections |
+| 2xx | Warning to check what the server returned |
+| 5xx | Warning even for a single suspicious request |
+| Other | Warning for review |
+
+A 2xx response alone does not prove exploitation. The audit log retains up
+to three examples per group with the method, matched fragment and status.
+The report omits full URLs and query values. A separate warning appears
+when the count rises by at least 50 and reaches at least three times the
+previous count for the same log path and tail length. The first observation
+establishes the comparison count. Log rotation can affect this comparison.
+The general `APACHE_5XX_THRESHOLD` (default 50) still covers all requests.
+See the [Apache log documentation](https://httpd.apache.org/docs/current/en/logs.html#virtualhost).
 
 The daily PHP scan looks for suspicious use of dynamic execution, request
 parameters and obfuscation in PHP-like files. Files above `WEB_MAX_BYTES`
