@@ -11,7 +11,7 @@ The tool is designed for Debian, Ubuntu and Linux Mint systems using Perl and Ba
 APT and the system journal. It runs locally as root and can be scheduled with
 cron. Findings go to a private audit log, with optional HTML reports and email.
 
-The current version is **1.4.0**, licensed under the [Apache License 2.0](LICENSE).
+The current version is **1.5.0**, licensed under the [Apache License 2.0](LICENSE).
 
 ## Contents
 
@@ -286,7 +286,7 @@ bound to the host's `/etc/machine-id` and the configuration used to create it.
 
 ## Reviewing groups of findings
 
-Run a full scan after installing version 1.4.0. A completed scan with
+Run a full scan after installing or updating. A completed scan with
 warnings (exit 1) is suitable for review. Resolve scan errors (exit 2)
 first. A quick scan never replaces the full review inventory.
 
