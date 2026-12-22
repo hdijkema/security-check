@@ -132,6 +132,7 @@ sub defaults {
         WEB_SERVICE_USERS => [qw(www-data)],
         UPLOAD_ROOTS => [],
         UPLOAD_EXCLUDE_PATHS => [],
+        UPLOAD_VERIFIED => [],
         UPLOAD_QUICK => 1,
         UPLOAD_LOOKBACK_MIN => 30,
         UPLOAD_SAMPLE_BYTES => 65536,
@@ -222,6 +223,8 @@ sub parse_ini {
 }
 
 my @trusted_ssh;
+my %verified_paths;
+our $verified_upload;
 sub ssh_network {
     my ($addr, $bits) = $_[0] =~ m{\A([^/]+)(?:/([0-9]{1,3}))?\z};
     my $family = defined($addr) && $addr =~ /:/ ? AF_INET6 : AF_INET;
@@ -258,6 +261,13 @@ sub load_config {
     }
     fail('Invalid MAIL_MODE') unless $cfg{MAIL_MODE} =~ /\A(summary|findings|full)\z/;
     fail('Invalid CVE_KEV_FILE') if length($cfg{CVE_KEV_FILE}) && $cfg{CVE_KEV_FILE} !~ m{\A/.};
+    %verified_paths = ();
+    for (list('UPLOAD_VERIFIED')) {
+        my ($hash, $path) = /\A([a-f0-9]{64})[ ]+(\/.+)\z/;
+        fail('Invalid UPLOAD_VERIFIED: expected SHA256 and absolute file path')
+            unless defined $path && $path !~ /[\r\n*?\[\]]/ && !exists $verified_paths{$path};
+        $verified_paths{$path} = $hash;
+    }
     @trusted_ssh = map { ssh_network($_) } list('ALLOWED_SSH_IPS');
     fail('Invalid OUTBOUND_MODE') unless $cfg{OUTBOUND_MODE} =~ /\A(all|likely-outbound)\z/;
     fail('Invalid CVE_BACKEND') unless $cfg{CVE_BACKEND} =~ /\A(auto|debsecan|ubuntu-pro)\z/;
@@ -423,14 +433,43 @@ sub baseline {
     return $dir;
 }
 
+sub directory_changes {
+    my ($name, $rows) = @_;
+    my %dirs;
+    for my $path (keys %$rows) {
+        my $entry = $rows->{$path};
+        my $action = $entry->{'-'} && $entry->{'+'} ? 'modified' : $entry->{'-'} ? 'removed' : 'added';
+        my $category = $path =~ m{(?:^|/)(?:etc|config)(?:/|$)|\.(?:conf|ini|cfg|service)$} ? 'configuration'
+                     : $path =~ m{/(?:bin|sbin|libexec|lib\d*)/} || $name eq 'privileged.tsv' ? 'binaries'
+                     : $path =~ m{/(?:tmp|run|cache|logs?|sessions?)/} ? 'volatile' : 'data';
+        my $dir = $path;
+        $dir =~ s{/[^/]+$}{};
+        ++$dirs{"$category " . ($dir || '/')}{$action};
+    }
+    for my $key (sort keys %dirs) {
+        note("Integrity $name $key " . join(' ', map { "$_=" . ($dirs{$key}{$_} // 0) } qw(added removed modified)));
+    }
+}
+
 sub compare {
-    my ($old, $new, $name) = @_;
+    my ($old, $new, $name, $diff) = @_;
     my $rc = run("$work/diff", 'diff', '-u', '--label', "approved/$name", '--label', "current/$name",
                  "$old/$name", "$new/$name");
     if (!$rc) { note("$name unchanged") }
     elsif ($rc == 1) {
         finding("$name differs (added +, removed -)");
-        print contents("$work/diff");
+        my $fh = input("$work/diff");
+        my %paths;
+        while (<$fh>) {
+            print;
+            next unless $diff;
+            print $diff $_ or fail('Cannot save full diff');
+            next unless $name =~ /^(quick|full|privileged)\.tsv$/ && /^([+-])([^\t]+)\t([^\t\n]+)/;
+            my ($side, $path, $meta) = ($1, $2, $3);
+            next if $meta eq 'MISSING';
+            $paths{$path}{$side} = 1;
+        }
+        directory_changes($name, \%paths) if %paths;
     } else { error("Comparison failed: $name") }
 }
 
@@ -666,7 +705,8 @@ sub webshells {
 sub upload_name {
     my ($name, $label) = @_;
     if ($name =~ /\.(php(?:[0-9.].*)?|phtml|phar|pht|cgi|pl|py|sh|jsp|aspx?|shtml|fcgi)\z/is) {
-        finding("Script-like filename in upload tree: $label");
+        if ($verified_upload) { note("Verified script-like filename: $label") }
+        else { finding("Script-like filename in upload tree: $label") }
     } elsif ($name =~ m{(?:^|[/\\])(?:\.htaccess|\.user\.ini|php\.ini|web\.config)\z}i) {
         finding("Server/runtime control file in upload tree: $label");
     }
@@ -677,11 +717,76 @@ sub upload_kind {
     return 'ZIP' if $data =~ /\APK(?:\x03\x04|\x05\x06)/;
     return 'gzip' if $data =~ /\A\x1f\x8b/;
     return 'unsupported archive' if $data =~ /\A(?:Rar!\x1a\x07|7z\xbc\xaf\x27\x1c|BZh[1-9]|\xfd7zXZ\0|.{257}ustar)/s;
+    return 'OLE/CFB' if $data =~ /\A\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1/;
     return 'PDF' if $data =~ /\A%PDF-/;
-    return 'image' if $data =~ /\A(?:GIF8[79]a|\x89PNG\r\n\x1a\n|\xff\xd8\xff|RIFF....WEBP|II\x2a\0|MM\0\x2a|BM)/s;
+    return 'JPEG' if $data =~ /\A\xff\xd8\xff/;
+    return 'PNG' if $data =~ /\A\x89PNG\r\n\x1a\n/;
+    return 'GIF' if $data =~ /\AGIF8[79]a/;
+    return 'WebP' if $data =~ /\ARIFF....WEBP/s;
+    return 'TIFF' if $data =~ /\A(?:II\x2a\0|MM\0\x2a)/;
+    return 'BMP' if $data =~ /\ABM/;
+    return 'media' if $data =~ /\A(?:....ftyp|OggS|ID3|RIFF....(?:WAVE|AVI ))/s;
     return 'executable' if $data =~ /\A(?:\x7fELF|MZ|\xca\xfe\xba\xbe|#![ \t]*\/)/;
     return 'binary' if $data =~ /[\0-\x08\x0e-\x1f]/;
+    if ($data =~ /[\x80-\xff]/) {
+        my $copy = $data;
+        return 'binary' unless utf8::decode($copy);
+    }
     return 'text';
+}
+
+# A short echo tag can occur by chance. Require a plausible expression
+# with a terminator in the same printable run for binary containers.
+sub embedded_php {
+    my ($data) = @_;
+    while ($data =~ /<\?(php(?=\s)|=)/ig) {
+        my $tag = lc $1;
+        my ($code) = substr($data, pos($data), 2048) =~ /\A[ \r\n\t]*+([\t\r\n -~]+)/;
+        next unless defined $code;
+        return 1 if $code =~ /\A(?:eval|assert|system|shell_exec|passthru|exec|include|require|base64_decode)\s*\(/i;
+        next unless $code =~ /;|\?>/;
+        return 1 if $code =~ /\A(?:\$[a-z_]\w*|[a-z_]\w*\s*\(|['"][^'"]*['"]|\d+\s*(?:;|\?>))/i;
+        return 1 if $tag eq 'php' && $code =~ /\A(?:echo|print|include|require|function|if|return|class|namespace)\b/i;
+    }
+    return 0;
+}
+
+sub embedded_pe {
+    my ($data) = @_;
+    while ($data =~ /MZ/g) {
+        my $start = pos($data) - 2;
+        last if $start + 64 > length $data;
+        my $offset = unpack('V', substr($data, $start + 60, 4));
+        next if $offset < 64 || $start + $offset + 4 > length $data;
+        return 1 if substr($data, $start + $offset, 4) eq "PE\0\0";
+    }
+    return 0;
+}
+
+sub inspect_payload {
+    my ($data, $kind, $label, $end) = @_;
+    if ($kind eq 'text' && $data =~ /<\?(?:php(?:\s|\z)|=)/i) {
+        my $danger = $data =~ /\b(?:eval|assert|system|shell_exec|passthru|exec|proc_open|popen)\s*\(/i
+                  || $data =~ /\$_(?:GET|POST|REQUEST|COOKIE)\s*\[[^\]]+\]\s*\(/i;
+        if ($danger) { finding("Possible PHP webshell pattern: $label") }
+        elsif ($verified_upload) { note("Verified PHP content: $label") }
+        else { finding("PHP opening tag in upload content (any extension): $label") }
+    } elsif (embedded_php($data)) {
+        finding("Suspicious $kind polyglot in upload: $label");
+    }
+    if ($data =~ /\x7fELF[\x01\x02][\x01\x02]\x01/
+        || embedded_pe($data)
+        || $data =~ m{(?:%%EOF|IEND....|\xff\xd9|;\x00)\s*(?:MZ|\x7fELF|\#!\s*/|PK\x03\x04)}s) {
+        finding("Embedded executable or archive in $kind upload: $label");
+    }
+    return unless $end;
+    my %markers = (JPEG => "\xff\xd9", PNG => "IEND\xaeB\x60\x82", PDF => '%%EOF');
+    if (my $marker = $markers{$kind}) {
+        my $offset = rindex($end, $marker);
+        if ($offset < 0 || substr($end, $offset + length $marker) =~ /[^\0\r\n\t ]/) {
+            finding("Structural anomaly in $kind upload (missing end or trailing data): $label");
+        }
+    }
 }
 
 sub inspect_content {
@@ -722,11 +827,8 @@ sub inspect_content {
         finding("Archive inspection incomplete (unsupported format): $label");
     } elsif ($kind eq 'executable') {
         finding("Executable content in upload: $label");
-    } elsif ($kind eq 'text') {
-        finding("PHP opening tag in upload content (any extension): $label") if $data =~ /<\?(?:php(?:\s|\z)|=)/i;
-    } elsif ($data =~ /<\?(?:php\s+|=)[\t\r\n -~]{1,2048}?(?:\?>|;)/i
-             || $data =~ /(?:%%EOF|IEND....|\xff\xd9)\s*(?:PK\x03\x04|MZ|\x7fELF|<\?php)/s) {
-        finding("Suspicious $kind polyglot in upload: $label");
+    } else {
+        inspect_payload($data, $kind, $label, $data);
     }
     return $kind;
 }
@@ -734,16 +836,43 @@ sub inspect_content {
 sub inspect_upload {
     my ($path) = @_;
     my $label = quoted($path);
+    local $verified_upload = 0;
     sysopen my $fh, $path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK or return error("Cannot open upload: $label");
     return error("Upload changed type: $label") unless -f $fh;
-    my $data;
-    defined read($fh, $data, $cfg{UPLOAD_SAMPLE_BYTES}) or return error("Cannot read upload: $label");
+    my $size = -s $fh;
+    return error("Cannot stat upload: $label") unless defined $size;
+    my $max = 8 * 1024 * 1024;
+    my $requested = $cfg{UPLOAD_SAMPLE_BYTES};
+    my $hash = $verified_paths{$path};
+    my $bytes = $hash && $size <= $max ? $size + 1 : $requested;
+    defined read($fh, my $data, $bytes) or return error("Cannot read upload: $label");
+    return error("Upload changed during inspection: $label") if length($data) < $bytes && length($data) != $size;
+    if ($hash) {
+        $verified_upload = $size <= $max && length($data) == $size && sha256_hex($data) eq $hash;
+        if ($verified_upload) { note("Verified upload path and SHA256: $label") }
+        else { finding("Upload exception hash mismatch or size limit: $label") }
+    }
+    upload_name($path, $label);
     my $kind = upload_kind($data);
     if ($kind eq 'ZIP' || $kind eq 'gzip') {
-        my $max = 8 * 1024 * 1024;
-        return finding("Archive inspection incomplete (input size limit): $label") if -s $fh > $max;
-        seek($fh, 0, 0) && defined read($fh, $data, $max + 1) or return error("Cannot read archive: $label");
-        return finding("Archive inspection incomplete (input size limit): $label") if length($data) > $max;
+        if ($size > $max) {
+            finding("Archive inspection incomplete (input size limit): $label");
+            return $kind;
+        }
+        if (length($data) != $size) {
+            seek($fh, 0, 0) && defined read($fh, $data, $max + 1) && length($data) == $size
+                or return error("Cannot read archive: $label");
+        }
+        if ($kind eq 'ZIP') {
+            my $eocd = rindex($data, "PK\x05\x06");
+            if ($eocd >= 0 && $eocd + 22 <= length($data)) {
+                my $end = $eocd + 22 + unpack('v', substr($data, $eocd + 20, 2));
+                if ($end < length($data)) {
+                    finding("Structural anomaly in ZIP upload (trailing data): $label");
+                    inspect_payload(substr($data, $end), 'ZIP', $label);
+                }
+            }
+        }
         local $SIG{ALRM} = sub { die "time limit\n" };
         my $result = eval {
             alarm 3;
@@ -752,11 +881,22 @@ sub inspect_upload {
         alarm 0;
         unless ($result) {
             my $reason = $@ =~ /^(\w+ limit)\n\z/ ? $1 : 'invalid, encrypted or unsupported';
-            return finding("Archive inspection incomplete ($reason): $label");
+            finding("Archive inspection incomplete ($reason): $label");
+            return $kind;
         }
         return $result;
     }
-    return inspect_content($data, $label, undef, 0);
+    return inspect_content($data, $label, undef, 0) if $kind eq 'executable' || $kind eq 'unsupported archive';
+    my $tail = $data;
+    if ($size > length($data)) {
+        my $start = $size - $requested;
+        seek($fh, $start, 0) && defined read($fh, $tail, $requested) && length($tail) == $requested
+            or return error("Cannot read upload tail: $label");
+        inspect_payload($tail, $kind, $label) if $start >= length($data);
+        $data .= substr($tail, length($data) - $start) if $start < length($data);
+    }
+    inspect_payload($data, $kind, $label, $tail);
+    return $kind;
 }
 
 sub upload_scan {
@@ -764,6 +904,7 @@ sub upload_scan {
     return if $type eq 'quick' && !$cfg{UPLOAD_QUICK};
     for my $root (list('UPLOAD_ROOTS')) {
         unless (-d $root && !-l $root) { error('Upload root unavailable or symlink: ' . quoted($root)); next }
+        note("Upload root: " . quoted($root));
         my %formats;
         my $cutoff = time - 60 * $cfg{UPLOAD_LOOKBACK_MIN};
         traverse($root, 'upload scan', sub {
@@ -772,7 +913,6 @@ sub upload_scan {
             return finding('Symlink in upload tree: ' . quoted($p)) if S_ISLNK($s[2]);
             return unless S_ISREG($s[2]);
             return if $type eq 'quick' && $s[9] < $cutoff && $s[10] < $cutoff;
-            upload_name($p, quoted($p));
             finding('Executable permission in upload tree: ' . quoted($p)) if $s[2] & 0111;
             my $kind = inspect_upload($p);
             ++$formats{$kind} if defined $kind;
@@ -899,6 +1039,7 @@ sub package_origins {
             my $release = $1;
             $repo{$index} = $release =~ /(?:^|,)o=Debian(?:,|$)/ &&
                             $release =~ /(?:^|,)n=\Q$suite\E(?:-security|-updates)?(?:,|$)/ ? 'Debian'
+                          : $release =~ /(?:^|,)o=Debian(?:,|$)/ ? 'other-release'
                           : "$index $release" =~ /sury/i ? 'Sury'
                           : "$index $release" =~ /mariadb/i ? 'MariaDB' : 'third-party';
             undef $index;
@@ -949,7 +1090,7 @@ sub kev_ids {
 }
 
 sub debsecan_entries {
-    my ($data) = @_;
+    my ($data, $suite) = @_;
     my %groups;
     for my $record (split /(?=^(?:CVE|TEMP)-)/m, $data) {
         next unless $record =~ /\S/;
@@ -963,7 +1104,10 @@ sub debsecan_entries {
         $g->{urgency} //= 'unknown';
         $g->{urgency} = $urgency if $urgency && ($severity{$urgency} // 0) > $severity{$g->{urgency}};
         my $item = $g->{packages}{$name}{$installed} //= { source_version => $srcver, fixes => {} };
-        $item->{available} = 1 if $record =~ /^  fix is available for the selected suite/m;
+        if ($record =~ /^  fix is available for the selected suite \(([^)]+)\)/m) {
+            if ($1 eq $suite) { $item->{available} = 1 }
+            else { $item->{foreign_suite} = 1 }
+        }
         while ($record =~ /^  fixed on branch:\s+([\w.+-]+) (\S+) \((source|binary) package\)/mg) {
             $item->{fixes}{$2} = $3 if $1 eq ($3 eq 'source' ? $source : $name);
         }
@@ -990,34 +1134,40 @@ sub classify_cve {
             if ($missing) {
                 for my $v (sort keys %$current) {
                     my $actual = origin($p, $v);
-                    $unknown = 1 unless $actual eq 'Debian' &&
+                    $unknown = 1 unless !$item->{foreign_suite} && $actual eq 'Debian' &&
                         (($fixes->{$v} // '') eq 'binary' || ($fixes->{$current->{$v}} // '') eq 'source');
                     push @details, "$name installed=$v origin=$actual candidate=$candidate candidate-origin=$target previous=$version branch-fixes=$fix";
                 }
                 next;
             }
-            $unknown = 1 if $from ne 'Debian' || ($current->{$version} // '') ne $item->{source_version};
-            $update = 1 if $item->{available} && $target eq 'Debian' && $candidate ne $version
+            # A tracker row that conflicts with the installed branch is inconclusive.
+            $unknown = 1 if $item->{foreign_suite} || $from ne 'Debian'
+                || ($current->{$version} // '') ne $item->{source_version}
+                || ($fixes->{$version} // '') eq 'binary'
+                || ($fixes->{$item->{source_version}} // '') eq 'source';
+            $update = 1 if $from eq 'Debian' && $item->{available} && $target eq 'Debian' && $candidate ne $version
                 && exists $fixes->{$candidate};
             my $available = $item->{available} ? 'yes' : 'unknown';
             push @details, "$name installed=$version origin=$from candidate=$candidate candidate-origin=$target suite-fix=$available branch-fixes=$fix";
         }
     }
     return 'REMOVED' if $missing && !@details;
-    my $status = $unknown ? 'UNVERIFIED' : $missing ? 'FIXED' : $update ? 'UPDATE' : 'VULNERABLE';
+    my $status = $unknown ? 'UNVERIFIED' : $missing ? 'FIXED' : 'VULNERABLE';
+    my $patch = $status eq 'FIXED' ? 'installed' : $update && !$unknown ? 'UPDATE' : 'unconfirmed';
     my $known = !$kev ? 'unknown' : $kev->{$g->{id}} ? 'yes' : 'no';
-    $g->{line} = "$status $g->{id} source=$source urgency=$g->{urgency} KEV=$known " . join('; ', @details);
+    $g->{line} = "$status $g->{id} source=$source urgency=$g->{urgency} KEV=$known patch=$patch " . join('; ', @details);
     $g->{line} .= ' absent-from-feed' if $missing && $unknown;
     return $status;
 }
 
 sub debian_report {
     my ($suite) = @_;
-    my $groups = debsecan_entries(contents("$work/cve"));
+    my $groups = debsecan_entries(contents("$work/cve"), $suite);
     my ($packages, $policy) = package_origins($suite);
     my $kev = kev_ids();
     my $file = "$STATE/cve-$suite.json";
-    my $old = -e $file ? decode_json(contents($file)) : {};
+    my $initial = !-e $file;
+    my $old = $initial ? {} : decode_json(contents($file));
     my (%counts, %changes, @rows, %vendors, %unmapped);
     for my $source (keys %$packages) {
         for my $name (keys %{$packages->{$source}}) {
@@ -1044,28 +1194,45 @@ sub debian_report {
         my $status = classify_cve($g, $packages, $policy, $kev, !exists $groups->{$key});
         if ($status eq 'REMOVED' || $status eq 'FIXED') {
             ++$changes{resolved};
-            note("CVE resolved: " . ($status eq 'REMOVED' ? "$key package removed" : $g->{line}));
+            note("CVE detail: resolved " . ($status eq 'REMOVED' ? "$key package removed" : $g->{line}));
+            push @rows, [3, 'resolved', ($status eq 'REMOVED' ? "REMOVED $key" : $g->{line})];
             next;
         }
         $groups->{$key} = $g;
-        my $change = !$old->{$key} ? 'new' : $g->{line} ne $previous ? 'changed' : 'unchanged';
+        my $change = $initial ? 'initial' : !$old->{$key} ? 'new' : $g->{line} ne $previous ? 'changed' : 'unchanged';
         ++$changes{$change};
         ++$counts{$status};
-        my $priority = $status eq 'UPDATE' ? 1 : $g->{urgency} eq 'high' ? 2 :
-                       $change ne 'unchanged' ? 3 : 4;
+        my $update = $g->{line} =~ / patch=UPDATE /;
+        ++$counts{UPDATE} if $update;
+        ++$counts{KEV} if $g->{line} =~ / KEV=yes /;
+        ++$counts{high} if $g->{urgency} eq 'high';
+        my $priority = $update ? 1 : $g->{urgency} eq 'high' ? 2 :
+                       $change =~ /^(new|changed)$/ ? 3 : 4;
         $priority -= 5 if $g->{line} =~ /KEV=yes/;
         push @rows, [$priority, $change, $g->{line}];
     }
-    my $summary = join(' ', (map { "$_=" . ($counts{$_} // 0) } qw(UPDATE VULNERABLE UNVERIFIED)),
-                            (map { "$_=" . ($changes{$_} // 0) } qw(new changed resolved unchanged)));
-    @rows ? finding("Debian CVEs: $summary") : note("Debian CVEs: $summary");
+    my $summary = join(' ', (map { "$_=" . ($counts{$_} // 0) } qw(VULNERABLE UNVERIFIED UPDATE high KEV)),
+                            (map { "$_=" . ($changes{$_} // 0) } qw(initial new changed resolved unchanged)));
+    keys(%$groups) ? finding("Debian CVEs: $summary") : note("Debian CVEs: $summary");
     my $shown = 0;
+    my %critical;
     for my $row (sort { $a->[0] <=> $b->[0] || $a->[2] cmp $b->[2] } @rows) {
         my ($rank, $change, $line) = @$row;
-        if ($shown < $cfg{CVE_MAX_LINES} && $rank < 4) {
-            finding("$line [$change]");
+        if ($shown < $cfg{CVE_MAX_LINES} && $shown < 12 && $rank < 4) {
+            my ($brief) = split / [^ ]+ installed=/, $line, 2;
+            if ($change eq 'resolved') { note("CVE resolved: $brief") }
+            else {
+                finding("$brief [$change]");
+                note("CVE detail: $line [$change]");
+            }
             ++$shown;
-        } else { note("CVE detail: $line [$change]") }
+        } elsif ($change ne 'resolved') {
+            note("CVE detail: $line [$change]");
+            ++$critical{$1} if $line =~ / source=(\S+) urgency=\S+ KEV=yes /;
+        }
+    }
+    if (%critical) {
+        note('Additional KEV findings by source: ' . join(', ', map { "$_=$critical{$_}" } sort keys %critical));
     }
     note('Additional CVE details in local report: ' . (@rows - $shown)) if @rows > $shown;
     # Hash every active row, independent of display limits and transition labels.
@@ -1121,7 +1288,11 @@ sub check {
     else {
         finding('Configuration differs from approved baseline; review scope')
             if contents("$old/config.sha256") ne contents("$current/config.sha256");
-        compare($old, $current, $_) for ($type eq 'full' ? @full : @quick);
+        open my $diff, '>', "$work/changes" or fail('Cannot create diff report');
+        compare($old, $current, $_, $diff) for ($type eq 'full' ? @full : @quick);
+        close $diff or fail('Cannot close diff report');
+        rename "$work/changes", "$STATE/latest-$type.diff" or fail('Cannot save diff report');
+        note("Full diff: $STATE/latest-$type.diff") if -s "$STATE/latest-$type.diff";
     }
     accounts();
     processes();
@@ -1147,6 +1318,134 @@ sub open_mail {
     return $mail;
 }
 
+# Keep the raw report for audit, attachments and repeat detection. Only
+# the console and findings mail use the bounded presentation below.
+sub concise_report {
+    my ($path, $overview_only) = @_;
+    my (%installers, %checks, %vendor, %cves, %login, %uploads, @actions);
+    my $fh = input($path);
+    my ($header, $totals, $diff, $root, %rows, %counts, %limits, %hidden);
+    my @sections = ('Critical', 'Errors', 'Security updates', 'Integrity', 'Access', 'Uploads', 'Other', 'Coverage');
+    while (<$fh>) {
+        chomp;
+        if (/^INFO  security-check /) { $header = $_; next }
+        if (/^SUMMARY /) { $totals = $_; next }
+        if (/^INFO  Full diff: /) { $diff = $_; next }
+        if (/^INFO  Upload root: (.*)/) { $root = $1; next }
+        if (/^INFO  Upload tree checked/) { undef $root; next }
+        if (/^(?:INFO|WARN)  Debian CVEs: (.+)/) {
+            %cves = $1 =~ /(\w+)=(\d+)/g;
+        }
+        if (/^INFO  CVE detail: UNVERIFIED (\S+) source=(\S+)/) { ++$vendor{$2}; next }
+        if (/^(?:INFO|WARN)  SSH accepted login: user=(\S+) ip=\S+ count=(\d+)/) {
+            $login{$1} += $2;
+        }
+        ++$checks{integrity} if /^WARN  (?:\w+\.tsv differs|Configuration differs)/;
+        ++$checks{archive} if /^WARN  Archive inspection incomplete/;
+        ++$checks{exec} if /^WARN  (?:Executable content|Embedded executable)/;
+        ++$checks{polyglot} if /^WARN  Suspicious .* polyglot/;
+        ++$checks{shell} if /^WARN  Possible PHP webshell/;
+        ++$checks{access} if /^WARN  SSH accepted login/;
+        ++$checks{apache} if /^WARN  Apache: .*with 2xx/;
+        ++$checks{errors} if /^ERROR /;
+        if (/^WARN  (?:Script-like filename in upload tree|PHP opening tag in upload content \(any extension\)): (.+)/) {
+            my $file = $1;
+            if ($file =~ m{^(.+?/(?:extensions?|installers?))/([^/]+)/}i) {
+                my ($dir, $pkg) = ($1, $2);
+                $installers{$dir}{packages}{$pkg} = 1;
+                $installers{$dir}{files}{$file} = 1;
+                ++$installers{$dir}{signals};
+                next;
+            }
+            $uploads{$file} = 1 unless $file =~ /!/;
+        }
+        next unless /^(?:WARN  |ERROR |INFO  (?:Integrity |Upload formats:|SSH accepted|Apache log checked:|Debian CVEs:|Additional KEV|Additional CVE|CVE resolved:|Verified upload path))/;
+        my $section = /^INFO  Additional KEV/ || /^WARN  (?:VULNERABLE|UNVERIFIED) \S+ source=\S+ urgency=\S+ KEV=yes/ ? 'Critical'
+                    : /^ERROR / ? 'Errors'
+                    : /^WARN  (?:Possible PHP webshell|Embedded executable|Executable content|Suspicious .* polyglot|Unexpected UID 0|\/etc\/ld.so.preload|privileged.tsv differs|Upload exception hash mismatch)/ ? 'Critical'
+                    : /^(?:INFO|WARN)  (?:Debian CVEs:|Additional CVE|CVE resolved:|UNVERIFIED|VULNERABLE|\d+ pending package action)/ ? 'Security updates'
+                    : /^(?:INFO|WARN)  (?:Integrity |\w+\.tsv differs|Configuration differs)/ ? 'Integrity'
+                    : /^WARN  (?:SSH|Apache|Gitea|Established TCP)/ ? 'Access'
+                    : /^INFO  / ? 'Coverage'
+                    : defined $root ? 'Uploads' : 'Other';
+        $section = 'Critical' if /^WARN  PHP opening tag .*: [^!]+$/;
+        $section = 'Access' if /^INFO  SSH accepted login: user=www-data /;
+        $_ .= " ($root)" if defined $root && /^INFO  Upload formats:/;
+        my $key = $_;
+        if ($section eq 'Uploads' && /^WARN  Archive inspection incomplete \(([^)]+)\):/) {
+            ++$limits{$root}{$1};
+            next;
+        }
+        if ($section eq 'Uploads' && /^(WARN  [^:]+): (.*)$/) {
+            my ($reason, $path) = ($1, $2);
+            # Group scripts by outer installer archive or application directory.
+            $path =~ s/!.*// or $path =~ s{/[^/]+$}{};
+            $path =~ s{(/(?:extensions?|installers?)/[^/]+)/.*}{$1}i;
+            $key = "$reason $root $path";
+        } elsif ($section eq 'Other' && /^(WARN  [^:]+): /) {
+            $key = $1;
+        }
+        my $id = "$section\0$key";
+        if (!$counts{$id}++) {
+            push @{$rows{$section}}, [$id, $_];
+        }
+    }
+    for my $app (sort keys %limits) {
+        my $text = join(', ', map { "$_=$limits{$app}{$_}" } sort keys %{$limits{$app}});
+        unshift @{$rows{Uploads}}, ['', "WARN  Archive inspection incomplete: $app ($text)"];
+    }
+    for my $dir (sort keys %installers) {
+        my $group = $installers{$dir};
+        my $packages = keys %{$group->{packages}};
+        my $files = keys %{$group->{files}};
+        unshift @{$rows{Uploads}}, ['', "Review extensions in $dir (directories: $packages, files: $files, signals: $group->{signals})"];
+    }
+    push @actions, "Check scan errors ($checks{errors}). Coverage may be incomplete." if $checks{errors};
+    my $suspect = ($checks{exec} // 0) + ($checks{polyglot} // 0) + ($checks{shell} // 0) + keys(%uploads);
+    push @actions, "Check uploads for executables, scripts or mixed formats ($suspect signals). Verify files before opening them." if $suspect;
+    push @actions, "Confirm that SSH access as www-data was expected (logins: $login{'www-data'})." if $login{'www-data'};
+    push @actions, "Check SSH logins from outside the allowlist." if $checks{access};
+    push @actions, "Review suspicious HTTP requests that returned 2xx." if $checks{apache};
+    push @actions, "Review changes against the approved baseline before accepting them." if $checks{integrity};
+    push @actions, "Review $cves{KEV} known exploited vulnerability records first." if $cves{KEV};
+    if (%cves) {
+        my $patch = $cves{UPDATE} ? "$cves{UPDATE} with matching updates" : "no matching update confirmed";
+        push @actions, "Package review: $cves{VULNERABLE} reported vulnerable, $cves{UNVERIFIED} unverified, $patch.";
+    }
+    push @actions, "Review incomplete archive checks ($checks{archive})." if $checks{archive};
+    my @out = ($header // 'security-check', $totals // 'Scan incomplete');
+    push @out, 'Warnings count individual checks. Several can refer to the same file.' if $totals && $totals =~ /warnings=[1-9]/;
+    push @out, '', 'What to review', map { "- $_" } @actions if @actions;
+    return join("\n", @out) . "\n" if $overview_only;
+    if (%vendor) {
+        my @top = sort { $vendor{$b} <=> $vendor{$a} || $a cmp $b } keys %vendor;
+        my $more = @top > 6 ? ' and ' . (@top - 6) . ' other sources' : '';
+        splice @top, 6 if @top > 6;
+        unshift @{$rows{'Security updates'}}, ['', 'Check vendor advisories: ' .
+            join(', ', map { "$_ ($vendor{$_})" } @top) . $more];
+    }
+    my %budget = ('Security updates' => 16, Integrity => 10, Access => 7, Uploads => 8, Other => 6, Coverage => 6);
+    for my $section (@sections) {
+        my $rows = $rows{$section} or next;
+        my $title = $section eq 'Critical' ? 'Inspect first' : $section;
+        push @out, '', "[$title]";
+        for my $row (@$rows) {
+            my ($id, $text) = @$row;
+            if (exists $budget{$section} && --$budget{$section} < 0) {
+                ++$hidden{$section};
+                next;
+            }
+            $text = substr($text, 0, 217) . '...' if length($text) > 220 && exists $budget{$section};
+            $text .= " ($counts{$id} occurrences)" if ($counts{$id} // 0) > 1;
+            push @out, $text;
+        }
+        push @out, "$hidden{$section} more groups in audit.log" if $hidden{$section};
+    }
+    push @out, $diff if $diff;
+    push @out, "Details: $LOG/audit.log";
+    return join("\n", @out) . "\n";
+}
+
 sub notify_mail {
     my ($status, $type, $report) = @_;
     return unless length $cfg{MAIL_TO};
@@ -1160,7 +1459,7 @@ sub notify_mail {
     }
     my $sha = Digest::SHA->new(256);
     my $fh = input($report);
-    my ($summary, %group, @order, $omitted, $cve);
+    my $cve;
     while (<$fh>) {
         if (/^INFO  CVE snapshot ([a-f0-9]{64})$/) { $sha->add($1); $cve = 1; next }
         next unless /^(?:(?:WARN|ERROR|SUMMARY) |[+-][^+-])/;
@@ -1168,27 +1467,11 @@ sub notify_mail {
         unless (/^WARN  (?:Debian CVEs:|(?:UPDATE|UNVERIFIED|VULNERABLE) (?:CVE|TEMP)-)/ || ($cve && /^SUMMARY /)) {
             $sha->add($_);
         }
-        if (/^SUMMARY /) { $summary = $_; next }
-        next unless $cfg{MAIL_MODE} eq 'findings' && /^(?:WARN|ERROR) /;
-        my ($key) = /^([^:\n]+)/;
-        $key = $_ if /^WARN  (?:Apache:|SSH accepted login:|(?:UPDATE|UNVERIFIED|VULNERABLE) (?:CVE|TEMP)-)/;
-        if (!exists $group{$key}) {
-            if (@order >= 100 && !/^ERROR /) { ++$omitted; next }
-            push @order, $key;
-            $group{$key} = [substr($_, 0, 1000), 0];
-        }
-        ++$group{$key}[1];
     }
     my $digest = $sha->hexdigest . "  -\n";
     return if $status && !$cfg{MAIL_REPEAT} && -f $file && contents($file) eq $digest;
     my $attach = $cfg{MAIL_ATTACH} || $cfg{MAIL_MODE} eq 'full';
-    my $body = $summary // "Scan incomplete\n";
-    for my $key ((grep { /^ERROR/ } @order), (grep { !/^ERROR/ } @order)) {
-        my ($example, $count) = @{$group{$key}};
-        chomp $example;
-        $body .= $example . ($count > 1 ? " ($count occurrences)" : '') . "\n";
-    }
-    $body .= "$omitted additional findings in local report\n" if $omitted;
+    my $body = concise_report($report, $cfg{MAIL_MODE} ne 'findings');
     local $SIG{PIPE} = 'IGNORE';
     my $name = hostname();
     $name =~ s/[\r\n]//g;
@@ -1233,10 +1516,10 @@ sub report {
     my $fh = input($path);
     open my $log, '>>', "$LOG/audit.log" or fail('Cannot append audit.log');
     while (<$fh>) {
-        print unless /^INFO  CVE (?:detail:|snapshot) /;
         print $log $_ or fail('Cannot append audit.log');
     }
     close $log or fail('Cannot append audit.log');
+    print concise_report($path);
     notify_mail($rc, $type, $path);
     return $rc;
 }

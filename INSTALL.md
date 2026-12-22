@@ -169,7 +169,7 @@ sudo security-check.sh --status
 sudo security-check.sh --quick
 ```
 
-Check that `Approved:` shows your ID. A clean scan ends with
+Check that `Approved:` shows your ID. A clean scan includes
 `SUMMARY warnings=0 errors=0`.
 
 ## 6. Check the results

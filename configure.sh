@@ -326,6 +326,9 @@ WEB_CODE_ROOTS=ARRAY
 WEB_SERVICE_USERS=ARRAY
 UPLOAD_ROOTS=ARRAY
 UPLOAD_EXCLUDE_PATHS=ARRAY
+# Optional exact installer exception. Replace the placeholder with a verified
+# 64-digit lowercase SHA256. Script names and ordinary PHP tags only (max 8 MiB).
+# UPLOAD_VERIFIED=REVIEWED_SHA256 /srv/crm/upload/installer.zip
 
 # GNU find -path exclusions. Exclusions reduce monitoring coverage.
 EXCLUDE_PATHS=ARRAY
@@ -352,7 +355,7 @@ UPDATE_MAX_LINES=200
 CHECK_CVE=VALUE
 CVE_BACKEND=auto
 CVE_TIMEOUT=300
-# Maximum prioritized CVE warnings. Other details remain in the local report.
+# The concise report shows at most 12 priority rows. Set a lower limit here.
 CVE_MAX_LINES=500
 # Optional root-owned local CISA KEV JSON catalog.
 # CVE_KEV_FILE=/etc/security-check/known_exploited_vulnerabilities.json
@@ -389,6 +392,6 @@ WEB_CONFIG_PATHS=/etc/php
 APACHE_DEFAULT_LOG_DIR=/var/log/apache2
 APACHE_5XX_THRESHOLD=50
 
-# Quick upload lookback in minutes and content prefix inspected in bytes.
+# Quick upload lookback in minutes and bytes sampled at each end of a file.
 UPLOAD_LOOKBACK_MIN=30
 UPLOAD_SAMPLE_BYTES=65536

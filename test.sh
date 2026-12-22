@@ -13,6 +13,90 @@ perl -c "$SCRIPT"
 perl -c ./configure.sh
 FIXTURE=$(mktemp -d)
 trap 'rm -rf -- "$FIXTURE"' EXIT
+# Exercise binary collisions and verified uploads independently of host services.
+perl - "$FIXTURE" <<'PERL'
+use strict;
+use warnings;
+require './security-check.sh';
+my $dir = shift;
+my $file = "$dir/test.php";
+my $php = '<?php echo "installer"; ?>';
+my $config = "$dir/verify.ini";
+write_file($config, "[security-check]\nUPLOAD_VERIFIED=" . Digest::SHA::sha256_hex($php) . " $file\n");
+load_config($config);
+sub inspect {
+    my ($path, $data) = @_;
+    write_file($path, $data);
+    my $output = '';
+    open my $log, '>', \$output or die;
+    local *STDOUT = $log;
+    my $type = inspect_upload($path);
+    return "$type $output";
+}
+my $ok = inspect($file, $php);
+die $ok unless $ok =~ /Verified upload/ && $ok !~ /WARN/;
+die unless inspect("$dir/other.php", $php) =~ /WARN  Script-like/;
+die unless inspect($file, "$php ") =~ /hash mismatch/;
+my $shell = '<?php eval($input); ?>';
+write_file($config, "[security-check]\nUPLOAD_VERIFIED=" . Digest::SHA::sha256_hex($shell) . " $file\n");
+load_config($config);
+die unless inspect($file, $shell) =~ /WARN  Possible PHP webshell/;
+my $blob = "$dir/binary";
+for my $tag ("<?=\0\x81", "<?=xyz;", "<?=\x80; ?>", "<?php \x01", "<?=;") {
+    for my $example (["OLE/CFB", "\xd0\xcf\x11\xe0\xa1\xb1\x1a\xe1", "\0"],
+                     ["JPEG", "\xff\xd8\xff\xe0", "\xff\xd9"],
+                     ["PNG", "\x89PNG\r\n\x1a\n", "IEND\xaeB\x60\x82"],
+                     ["PDF", "%PDF-1.6\nstream\n", "\nendstream\n%%EOF"]) {
+        my ($type, $start, $end) = @$example;
+        my $got = inspect($blob, "$start\0\x91$tag\x8a$end");
+        die $got unless $got eq "$type ";
+    }
+}
+die unless inspect($blob, "GIF89a\0<?=\$item ?>") =~ /polyglot/;
+die unless inspect($blob, "%PDF-1.6\n%%EOF\n" . $shell) =~ /polyglot/;
+die unless inspect($blob, "\xff\xd8\xff\xe0" . ('x' x 150000) . "\xff\xd9\x7fELF\2\1\1") =~ /Embedded executable/;
+die unless inspect($blob, "%PDF-1.6\nno end") =~ /Structural anomaly/;
+write_file($config, "[security-check]\nUPLOAD_VERIFIED=invalid $file\n");
+eval { load_config($config) };
+die unless $@ =~ /Invalid UPLOAD_VERIFIED/;
+my $pe = "MZ" . ("\0" x 58) . pack('V', 64) . "PE\0\0";
+die unless inspect($blob, "GIF89a\x00MZ" . ("x" x 64) . $pe) =~ /Embedded executable/;
+die unless inspect($blob, "\x90\x91<?=random;\x8a") eq 'binary ';
+my $pkg = { sample => { binary => { '1' => '1' } } };
+my $policy = { binary => { candidates => { '2' => 1 },
+    origins => { '1' => { Debian => 1 }, '2' => { Debian => 1 } } } };
+my $entry = "CVE-2025-1234\n  installed: binary 1\n             (built from sample 1)\n" .
+    "  fixed on branch:   sample 2 (source package)\n" .
+    "  fix is available for the selected suite (other)\n";
+my $group = debsecan_entries($entry, 'bookworm')->{'CVE-2025-1234 sample'};
+die unless classify_cve($group, $pkg, $policy, undef, 0) eq 'UNVERIFIED';
+$entry =~ s/\(other\)/(bookworm)/;
+$group = debsecan_entries($entry, 'bookworm')->{'CVE-2025-1234 sample'};
+$policy->{binary}{origins}{2} = { 'other-release' => 1 };
+die unless classify_cve($group, $pkg, $policy, undef, 0) eq 'VULNERABLE' && $group->{line} =~ /patch=unconfirmed/;
+$policy->{binary}{origins}{1} = { 'other-release' => 1 };
+die unless classify_cve($group, $pkg, $policy, undef, 0) eq 'UNVERIFIED';
+my $raw = "$dir/repetitive";
+write_file($raw, "INFO  Upload root: /crm/upload\n" .
+    join('', map { "WARN  Script-like filename in upload tree: /crm/upload/pkg!src/$_.php\n" } 1..300) .
+    join('', map { "WARN  Archive inspection incomplete (size limit): /crm/upload/$_\n" } 1..40) .
+    "WARN  Possible PHP webshell pattern: /crm/upload/suspect\nSUMMARY warnings=341 errors=0\n");
+my $brief = concise_report($raw);
+die $brief unless $brief =~ /300 occurrences/ && $brief =~ /size limit=40/ && $brief =~ /suspect/ && length($brief) < 800;
+write_file($raw, "INFO  SSH accepted login: user=www-data ip=192.0.2.1 count=2\n" .
+    "INFO  Upload root: /crm/upload\n" .
+    "WARN  Script-like filename in upload tree: /crm/upload/extensions/pkg/a.php\n" .
+    "WARN  PHP opening tag in upload content (any extension): /crm/upload/extensions/pkg/a.php\n" .
+    "WARN  Executable content in upload: /crm/upload/private-id\n" .
+    "WARN  Debian CVEs: VULNERABLE=7 UNVERIFIED=1 UPDATE=0\n" .
+    "INFO  CVE detail: UNVERIFIED CVE-2026-1234 source=example\nSUMMARY warnings=4 errors=0\n");
+my $overview = concise_report($raw, 1);
+die $overview unless $overview =~ /www-data.*logins: 2/ && $overview =~ /no matching update confirmed/
+    && $overview !~ /private-id|192\.0\.2/;
+my $report = concise_report($raw);
+die $report unless $report =~ /directories: 1, files: 1, signals: 2/ && $report =~ /example \(1\)/ && $report =~ /private-id/;
+PERL
+echo 'PASS: binary collisions, upload exceptions, polyglots and report grouping'
 ./install.pl --help >/dev/null
 mkdir -p "$FIXTURE/bin" "$FIXTURE/host"/{etc/logrotate.d,usr/local/sbin,var/lib,var/log}
 perl - "$FIXTURE" > "$FIXTURE/install-output" <<'PERL'
@@ -198,6 +282,7 @@ chmod 644 "$FIXTURE/code/app.php"
 : > "$FIXTURE/apache/access.log"
 : > "$FIXTURE/apache/error.log"
 printf 'original\n' > "$FIXTURE/quick/authorized keys"
+printf 'old\n' > "$FIXTURE/quick/obsolete.ini"
 printf 'original\n' > "$FIXTURE/full/config"
 printf 'ignored\n' > "$FIXTURE/web/cache/ignore.php"
 printf 'safe\n' > "$FIXTURE/web/index.php"
@@ -281,11 +366,12 @@ printf '\nMAIL_TO=admin@example.org\nMAIL_REPEAT=1\n' >> "$CONFIG"
 run 2 --quick
 grep -q '^Subject:' "$FIXTURE/mail"
 if grep -q 'attachment' "$FIXTURE/mail"; then exit 1; fi
+offset=$(stat -c %s "$LOG/audit.log")
 printf 'MAIL_ATTACH=1\n' >> "$CONFIG"
 run 2 --quick
 grep -q '^Content-Disposition: attachment; filename="security-check-quick.txt"' "$FIXTURE/mail"
 awk '/^Content-Transfer-Encoding: base64/{body=1; next} /^--/{body=0} body' "$FIXTURE/mail" |
-    base64 -d | cmp - "$FIXTURE/result"
+    base64 -d | cmp - <(tail -c "+$((offset + 1))" "$LOG/audit.log")
 mv "$FIXTURE/no-mail.ini" "$CONFIG"
 run 0 --candidate
 has 'Not approved'
@@ -394,20 +480,29 @@ while read -r status name source version srcver; do
     echo "             (built from $source $srcver)"
     if [[ $source == shared ]]; then
         echo '  fixed on branch:   shared 2 (source package)'
-        echo '  fix is available for the selected suite (bookworm)'
+        echo "  fix is available for the selected suite ($(sed -n 's/^VERSION_CODENAME=//p' /etc/os-release))"
     fi
 done < "$FIXTURE/installed" > "$FIXTURE/details"
 run 1 --full
-has 'UPDATE=1 VULNERABLE=1 UNVERIFIED=3 new=5'
-has 'UPDATE CVE-2025-1111 source=shared urgency=high KEV=yes'
+has 'VULNERABLE=2 UNVERIFIED=3 UPDATE=1 high=5 KEV=5 initial=5 new=0'
+has 'VULNERABLE CVE-2025-1111 source=shared urgency=high KEV=yes patch=UPDATE'
 for vendor in Sury MariaDB third-party; do
     grep -Fq "origin=$vendor" "$LOG/audit.log"
 done
 if grep -Fq 'INFO  CVE detail:' "$FIXTURE/result"; then exit 1; fi
 has 'Additional CVE details in local report: 4'
+has 'Additional KEV findings by source:'
+[[ $(grep -c 'CVE-2025-1111' "$FIXTURE/result") == 1 ]]
+cp "$FIXTURE/details" "$FIXTURE/initial"
+printf 'CVE-2025-2222\n  installed: libx 1\n             (built from x 1)\n' >> "$FIXTURE/details"
+run 1 --full
+has 'initial=0 new=1 changed=0 resolved=0 unchanged=5'
+mv "$FIXTURE/initial" "$FIXTURE/details"
 sed -i 's/high urgency/low urgency/g' "$FIXTURE/details"
 run 1 --full
-has 'new=0 changed=5'
+# The missing sixth entry remains unverified because its package is installed.
+has 'new=0 changed=6 resolved=0'
+grep -Fq 'UNVERIFIED CVE-2025-2222 source=x' "$LOG/audit.log"
 cp "$FIXTURE/details" "$FIXTURE/valid"
 echo 'bad response' > "$FIXTURE/details"
 run 2 --full
@@ -415,12 +510,12 @@ has 'Unrecognized debsecan'
 sed -i 's/shared 1 1/shared 2 2/g' "$FIXTURE/installed"
 tail -n +11 "$FIXTURE/valid" > "$FIXTURE/details"
 run 1 --full
-has 'CVE resolved: FIXED CVE-2025-1111 source=shared'
-has 'resolved=1 unchanged=4'
+grep -Fq 'resolved FIXED CVE-2025-1111 source=shared' "$LOG/audit.log"
+has 'resolved=1 unchanged=5'
 : > "$FIXTURE/details"
 run 1 --full
-has 'UNVERIFIED=4'
-has 'absent-from-feed'
+has 'UNVERIFIED=5'
+grep -Fq 'absent-from-feed' "$LOG/audit.log"
 printf 'MAIL_TO=admin@example.org\nMAIL_MODE=findings\n' >> "$CONFIG"
 cp "$FIXTURE/valid" "$FIXTURE/details"
 run 1 --full
@@ -460,7 +555,7 @@ sub packed {
 save('espocrm-id', packed('word/document.xml', '<doc/>'));
 save('odf-id', packed('mimetype', 'application/vnd.oasis.opendocument.text'));
 save('image-id', "GIF89a\0\1<?=\x80");
-save('pdf-id', "%PDF-1.6\n\0<?php \x80\0");
+save('pdf-id', "%PDF-1.6\n\0<?php \x80\0%%EOF");
 save('exe-id', "\x7fELF\0");
 save('poly-id', "GIF89a\0<?php echo 1; ?>");
 save('nest-id', packed('one', packed('two', '<?php /* fixture */')));
@@ -506,7 +601,7 @@ has 'GET /.env (200)'
 has 'OOXML=1'
 has 'ODF=1'
 has 'PDF=1'
-has 'Suspicious image polyglot'
+has 'Suspicious GIF polyglot'
 has 'Executable content in upload: '
 has 'uploads/exe-id'
 has 'uploads/gzip-id!'
@@ -516,7 +611,7 @@ has 'unsupported format'
 has 'size limit'
 has 'invalid, encrypted or unsupported'
 has 'Unsafe archive path'
-has 'zip-id!../hidden.php'
+grep -Fq 'zip-id!../hidden.php' "$LOG/audit.log"
 if grep -Eq 'SECRET|uploads/(image-id|pdf-id|espocrm-id|odf-id)' "$FIXTURE/result"; then exit 1; fi
 [[ $(grep -c 'Apache log checked: .*access.log' "$FIXTURE/result") == 1 ]]
 run 1 --full
@@ -527,6 +622,9 @@ run 1 --full
 if grep -Fq 'normal.txt' "$FIXTURE/result"; then echo 'FAIL: normal upload flagged'; exit 1; fi
 # Changes with spaces/newline, exclusions, symlinks, new port, SUID and webshell.
 printf 'changed\n' > "$FIXTURE/quick/authorized keys"
+mv "$FIXTURE/quick/obsolete.ini" "$FIXTURE/quick/replacement.ini"
+mkdir "$FIXTURE/quick/bin" "$FIXTURE/quick/cache"
+touch "$FIXTURE/quick/bin/program" "$FIXTURE/quick/cache/item"
 printf 'changed\n' > "$FIXTURE/web/cache/ignore.php"
 printf 'tcp LISTEN 0 128 0.0.0.0:4444 0.0.0.0:*\n' >> "$FIXTURE/ss"
 printf 'fixture only\n' > "$FIXTURE/full/setuid"
@@ -536,9 +634,16 @@ printf '%s\n' '<?php /* eval(base64_decode( */ ?>' > "$FIXTURE/web/suspect.php"
 run 1 --quick
 has 'quick.tsv differs'
 has 'ports.tsv differs'
+has "configuration $FIXTURE/quick added=1 removed=1 modified=0"
+has "binaries $FIXTURE/quick/bin added=1"
+has "volatile $FIXTURE/quick/cache added=1"
+has 'modified=1'
+grep -Fq 'obsolete.ini' "$STATE/latest-quick.diff"
+if grep -Fq 'obsolete.ini' "$FIXTURE/result"; then exit 1; fi
 run 1 --full
 has 'privileged.tsv differs'
 has 'Possible PHP webshell pattern'
+[[ $(wc -l < "$FIXTURE/result") -lt 65 ]]
 [[ -f $FIXTURE/web/suspect.php && -f $FIXTURE/full/setuid ]]
 if grep -Fq 'ignore.php' "$FIXTURE/result"; then echo 'FAIL: exclusion'; exit 1; fi
 # Candidate review must show differences but cannot implicitly approve.

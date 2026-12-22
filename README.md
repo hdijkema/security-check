@@ -291,8 +291,32 @@ bound to the host's `/etc/machine-id` and the configuration used to create it.
 | `security-check.sh --check-config FILE` | Validate INI settings without running a scan |
 | `security-check.sh --help` | Show the command-line interface |
 
-Only `--help` and `--check-config FILE` work without root. Checks print a report containing
-`INFO`, `WARN` and `ERROR` messages followed by a summary.
+Only `--help` and `--check-config FILE` work without root. Quick and full
+scans print totals, a short review checklist and grouped findings. Warning
+counts include multiple checks on the same file. Extension folders show
+distinct file and directory counts separately from the number of signals.
+The checklist calls out SSH use of the web service account `www-data` even
+from trusted addresses. This leaves the configured SSH severity unchanged. Critical alerts and errors
+come first. Other sections show a limited number of examples and indicate
+when additional groups are available. The private audit log contains the
+full report, including individual paths, CVE details and unified diffs.
+
+File changes are counted by manifest and directory. Path-based labels
+distinguish configuration, binaries, volatile paths and other data. A change
+to metadata or content counts as a modification. A rename appears as a
+removal and an addition. A volatile label never excludes a change from review.
+
+The latest comparison for each mode also has a separate root-only diff.
+A clean comparison replaces the corresponding file with an empty diff.
+Check the scan for comparison errors before relying on these files.
+
+```bash
+sudo less /var/lib/security-check/latest-quick.diff
+sudo less /var/lib/security-check/latest-full.diff
+```
+
+Candidate review still shows the complete differences. A scan never approves
+changes or modifies the baseline.
 
 | Exit status | Meaning |
 |---|---|
@@ -458,10 +482,13 @@ parameters and obfuscation in PHP-like files. Files above `WEB_MAX_BYTES`
 Add application storage directories to `UPLOAD_ROOTS`, including EspoCRM
 attachment directories. The scanner checks script-like names, server control
 files such as `.htaccess` and `.user.ini`, executable permissions and symlinks.
-It inspects the first `UPLOAD_SAMPLE_BYTES` bytes (default 64 KiB) by content,
-including extensionless files. Checks cover executable signatures, shebangs,
-PHP tags in text and signs of embedded code in images, PDFs and binary data.
-An isolated PHP tag in binary data is insufficient to identify a script.
+It samples up to `UPLOAD_SAMPLE_BYTES` bytes at each end of regular files
+(default 64 KiB per end). Content signatures identify extensionless files,
+including OLE/CFB documents, PDFs, JPEG, PNG, GIF, WebP and TIFF images.
+The scanner checks for embedded executables, plausible PHP syntax in binary
+data, and missing end markers or trailing data in PDFs, JPEGs and PNGs.
+A bare `<?=` inside binary data does not trigger a PHP warning. Format
+recognition is heuristic and does not validate the entire document.
 
 ZIP (including OOXML and ODF) and gzip entries are inspected in memory.
 No files are extracted to disk. Each outer archive has limits of 8 MiB
@@ -469,7 +496,24 @@ input, 16 MiB total decompressed data, 256 entries, two archive layers and
 three seconds. The scanner flags incomplete inspections, suspicious member
 names and Office macro projects. Recognized RAR, 7z, bzip2, xz and tar
 containers are reported as unsupported. These signature checks can miss
-other formats, obfuscation and payloads beyond the sampled prefix.
+other formats, obfuscation and payloads between samples. The summary groups
+incomplete inspections by upload root and reason, and repeated installer
+findings by archive or directory. The audit log retains each occurrence.
+
+For a reviewed installer, pin the exact file path and SHA-256 digest.
+Verify the digest against a trusted release before adding an exception.
+Replace the placeholder below with 64 lowercase hexadecimal characters.
+
+```ini
+# UPLOAD_VERIFIED=REVIEWED_SHA256 /srv/crm/upload/installer.zip
+```
+
+Repeat the setting for each file. Wildcards are rejected. For files up to
+8 MiB a match downgrades ordinary PHP tag and script-name findings for the
+file and its members to local information. A mismatch or oversized file
+produces a warning. Symlinks, permissions, control files, suspicious code,
+executables, archive limits and baseline checks remain active. Remove stale
+exceptions and review new releases independently.
 
 Quick checks sample files whose modification or change time falls within
 `UPLOAD_LOOKBACK_MIN` (30 minutes by default). Symlinks are always reported.
@@ -568,10 +612,15 @@ missing origins remain unknown. Keep APT indexes current separately.
 
 | Status | Meaning |
 |---|---|
-| `UPDATE` | A Debian suite fix is available and a different Debian candidate matches a listed branch fix for an affected binary. Review all binaries in the group. |
-| `VULNERABLE` | Debian reports exposure and the scanner could not confirm a matching update. |
+| `VULNERABLE` | The Debian backend reports exposure for an installed build traced to the selected release. |
 | `UNVERIFIED` | Vendor, origin or fix evidence is insufficient. Check vendor advisories and local package history. |
 | `FIXED` | A previous finding disappeared and remaining affected binaries match explicit Debian branch fixes from the previous report. |
+
+Patch availability is a separate field. `patch=UPDATE` means the suite has
+a fix and a different Debian candidate matches a listed branch fix for at
+least one affected binary. Review all binaries before updating. Otherwise
+the scanner reports `patch=unconfirmed`, or `patch=installed` for a verified
+resolution. The UPDATE, high urgency and KEV counts overlap status counts.
 
 A higher version alone never confirms a fix. Sury PHP, MariaDB vendor builds
 and other third-party packages need their own advisory review. A coverage
@@ -585,12 +634,14 @@ KEV status is unknown. An invalid configured catalog produces an error.
 
 Full scans compare findings with the last successful Debian inventory in
 `/var/lib/security-check/cve-<suite>.json`, separate from approved baselines.
-The first scan marks entries as new. Later scans count changes, unchanged
-entries and resolutions, identifying package removal separately. Disappearing
+The first scan records an initial inventory. Later scans count new, changed,
+unchanged and resolved findings, identifying package removal separately. Disappearing
 entries without fix evidence remain unverified while the package is installed.
 Known exploited, actionable, high-urgency and changed findings take priority.
-`CVE_MAX_LINES` limits individual CVE warnings. The local `audit.log` retains
-the remaining details and the summary includes all unverified findings.
+The summary shows up to 12 priority rows, or fewer if `CVE_MAX_LINES` is
+lower. The same budget covers active and resolved findings. Additional KEV
+findings are grouped by source. Totals include all unverified findings.
+The private `audit.log` retains individual entries regardless of display limits.
 
 Ubuntu uses the Ubuntu Pro Client (`pro`) for package security status, which
 may omit individual CVE identifiers. The optional backends may need current
@@ -623,8 +674,8 @@ Set `MAIL_REPEAT=1` to receive every alerting scan.
 
 | `MAIL_MODE` | Message contents |
 |---|---|
-| `summary` | Scan status, counts and local log path (default) |
-| `findings` | Summary plus errors and grouped warning examples |
+| `summary` | Status, counts, review checklist and local log path (default) |
+| `findings` | Grouped console report with critical findings, errors and warning examples |
 | `full` | Summary plus the current scan report as a text attachment |
 
 Set `MAIL_DAILY=1` to also send the first clean full scan of each UTC day.
