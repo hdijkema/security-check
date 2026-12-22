@@ -11,7 +11,7 @@ The tool is designed for Debian, Ubuntu and Linux Mint systems using Perl and Ba
 APT and the system journal. It runs locally as root and can be scheduled with
 cron. Findings go to a private audit log, with optional HTML reports and email.
 
-The current version is **1.6.1**, licensed under the [Apache License 2.0](LICENSE).
+The current version is **1.6.2**, licensed under the [Apache License 2.0](LICENSE).
 
 ## Contents
 
@@ -207,6 +207,7 @@ application-specific files when needed.
 | `WEB_SERVICE_USERS` | The actual web server and PHP runtime accounts |
 | `UPLOAD_ROOTS` | Directories containing user-uploaded files |
 | `SUID_ROOTS` | Filesystems to inspect for SUID and SGID files |
+| `VOLATILE_PATHS` | Monitored directories where ordinary runtime changes are informational |
 | `EXCLUDE_PATHS` | Explicit exclusions from integrity and applicable web scans |
 | `UPLOAD_EXCLUDE_PATHS` | Exclusions specific to upload scanning |
 
@@ -434,6 +435,35 @@ to permissions or ownership, symlinks, configuration and script files still
 require review. New executable files in temporary, runtime or upload paths
 and changes to the privileged inventory get priority under **Inspect first**.
 Every change remains in the diff and candidate review.
+
+### Volatile application data
+
+To reduce routine cache alerts without excluding files from integrity checks,
+add one literal absolute directory per line. This setting is empty by default.
+
+```ini
+VOLATILE_PATHS=/data/www/sysadm/data/cache
+VOLATILE_PATHS=/data/www/crm/data/cache
+VOLATILE_PATHS=/data/www/survey/tmp/assets
+```
+
+Choose only directories already covered by a file manifest. This setting
+does not add scan roots or override `EXCLUDE_PATHS`. Remove overlapping
+exclusions if you want these files monitored. Wildcards, the filesystem
+root and parent-directory references are rejected.
+
+Within these directories the scanner also recognizes ordinary `.repo`
+files with simple names and hexadecimal cache or asset subdirectories.
+Before downgrading a present data file to `INFO`, it reads the entire file,
+checks its hash against the current inventory, checks for executable
+signatures at the start and looks for PHP tags throughout. This extra read
+can increase scan time for large changed files. For PHP under
+`data/cache/application`, only the restricted data-only files described in
+[Runtime profiles](#runtime-profiles) qualify. Configuration files,
+symlinks, executable files, unsafe permissions and metadata changes
+remain subject to review. Upload scanning is independent.
+
+### Comparing scans
 
 The latest comparison for each mode also has a separate root-only diff.
 A clean comparison replaces the corresponding file with an empty diff.

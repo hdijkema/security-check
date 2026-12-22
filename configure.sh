@@ -230,6 +230,7 @@ sub wizard {
         ask_list('WEB_ROOTS', 'Directories containing website files (e.g. /var/www/html).', 'path');
         ask_list('WEB_CODE_ROOTS', 'Code directories intended to be read-only for the web service account (e.g. /var/www/html/src). Skip if unsure.', 'path');
         ask_list('UPLOAD_ROOTS', 'Directories for user-uploaded files (e.g. /var/www/html/uploads). These receive separate suspicious-file checks.', 'path');
+        ask_list('VOLATILE_PATHS', 'Monitored cache or asset directories where ordinary data changes are informational. Use literal absolute paths.', 'path');
         ask_list('EXCLUDE_PATHS', 'Paths or GNU find -path patterns to exclude from baselines and web scans. Exclusions reduce coverage.', 'path');
         ask_list('UPLOAD_EXCLUDE_PATHS', 'Paths to exclude only from the dedicated upload scan.', 'path');
         print STDERR "\n=== Apache logging ===\nLog scans inspect bounded tails. Vhost directories are checked for log files not covered by the scan.\n";
@@ -345,6 +346,9 @@ UPLOAD_EXCLUDE_PATHS=ARRAY
 # Optional exact installer exception. Replace the placeholder with a verified
 # 64-digit lowercase SHA256. Script names and ordinary PHP tags only (max 8 MiB).
 # UPLOAD_VERIFIED=REVIEWED_SHA256 /srv/crm/upload/installer.zip
+
+# Literal monitored runtime directories. No wildcards or traversal exclusions.
+VOLATILE_PATHS=ARRAY
 
 # GNU find -path exclusions. Exclusions reduce monitoring coverage.
 EXCLUDE_PATHS=ARRAY

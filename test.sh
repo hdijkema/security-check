@@ -304,6 +304,9 @@ STATE=$FIXTURE/state
 LOG=$FIXTURE/log
 mkdir -m 700 "$STATE" "$STATE/candidates" "$LOG" "$FIXTURE/quick" "$FIXTURE/full" "$FIXTURE/web"
 mkdir "$FIXTURE/web/cache" "$FIXTURE/web/uploads" "$FIXTURE/code" "$FIXTURE/apache" "$FIXTURE/vhosts"
+volatile="$FIXTURE/full/sysadm/data/cache"
+crmcache="$FIXTURE/full/crm/data/cache/application"
+mkdir -p "$volatile" "$volatile-other" "$crmcache"
 mkdir -p "$FIXTURE/full/data/cache/application" "$FIXTURE/full/tmp/assets" "$FIXTURE/full/data/logs"
 printf 'original\n' > "$FIXTURE/full/data/logs/site.log"
 chmod 755 "$FIXTURE/code"
@@ -325,6 +328,8 @@ cat > "$CONFIG" <<CONF
 [security-check]
 QUICK_PATHS=$FIXTURE/quick
 FULL_PATHS=$FIXTURE/full
+VOLATILE_PATHS=$volatile/
+VOLATILE_PATHS=$crmcache
 SUID_ROOTS=$FIXTURE/full
 APP_PATHS=
 WEB_ROOTS=$FIXTURE/web
@@ -538,6 +543,34 @@ mv "$FIXTURE/no-dpkg.ini" "$CONFIG"
 cmp "$STATE/current" "$FIXTURE/approved-pointer"
 mv "$STATE/accepted.json" "$FIXTURE/integrity-decisions"
 echo 'PASS: central integrity review, stale data, runtime profiles and dpkg findings'
+# Volatile roots change severity without pruning the manifest or its descendants.
+repo=204aeb21cb7143b73c04cd26234446cf.repo
+mkdir "$volatile/2"
+printf 'cached data\n' > "$volatile/2/$repo"
+echo '<?php return 123;' > "$crmcache/cronLastRunTime.php"
+run 0 --full
+has "INFO  Integrity: runtime data in $volatile/2 - 1 added ($repo)"
+has "INFO  Integrity: runtime data in $crmcache"
+grep -Fq "$repo" "$STATE/latest-full.diff"
+printf 'changed\n' > "$volatile/2/$repo"
+echo '<?php return 1; eval($fixture);' > "$crmcache/cronLastRunTime.php"
+perl -e 'print "x" x 65534, "<?php echo 1;"' > "$volatile/2/content.repo"
+printf '\x7fELF' > "$volatile/2/program.repo"
+touch "$volatile/2/unsafe.repo" "$volatile/2/exec.repo" "$volatile-other/$repo"
+chmod 666 "$volatile/2/unsafe.repo"
+chmod 755 "$volatile/2/exec.repo"
+ln -s /nonexistent "$volatile/2/link.repo"
+run 1 --full
+has "WARN  Integrity: runtime data in $crmcache"
+has "WARN  Integrity: files in $volatile-other"
+has "CRITICAL Integrity: runtime data in $volatile/2"
+for file in content.repo program.repo unsafe.repo link.repo; do
+    grep '^+' "$STATE/latest-full.diff" | grep -F "$file" >/dev/null
+done
+has "WARN  Integrity: runtime data in $volatile/2 - 4 added"
+has "INFO  Integrity: runtime data in $volatile/2 - 1 added ($repo)"
+mv "$volatile/2" "$volatile-other/$repo" "$crmcache/cronLastRunTime.php" "$FIXTURE/"
+echo 'PASS: volatile cache data, directory boundaries, PHP, permissions, executables and symlinks'
 # Benign log and cache changes remain in the full diff and return success.
 printf 'ordinary data\n' > "$FIXTURE/full/data/cache/item"
 printf 'rotation\n' > "$FIXTURE/full/data/logs/site.log"
@@ -684,7 +717,7 @@ write_file("$dir/mail-config", "[security-check]\nHTML_REPORT=1\nHTML_REPORT_DIR
 load_config("$dir/mail-config");
 eval { save_html('quick', $html) };
 die unless $@ =~ /private and root-owned/;
-for my $bad ('HTML_REPORT_DIR=/tmp/../etc', 'MAIL_FORMAT=xml', 'HTML_RETENTION_DAYS=0', 'HTML_REPORT=2') {
+for my $bad ('VOLATILE_PATHS=/', 'VOLATILE_PATHS=/app/*', 'VOLATILE_PATHS=/app/../etc', 'HTML_REPORT_DIR=/tmp/../etc', 'MAIL_FORMAT=xml', 'HTML_RETENTION_DAYS=0', 'HTML_REPORT=2') {
     write_file("$dir/mail-config", "[security-check]\n$bad\n");
     eval { load_config("$dir/mail-config") };
     die "Invalid setting accepted: $bad" unless $@;

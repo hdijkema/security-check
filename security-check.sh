@@ -18,7 +18,7 @@ use Cwd 'abs_path';
 umask 0077;
 $ENV{PATH} = '/usr/sbin:/usr/bin:/sbin:/bin';
 $ENV{LC_ALL} = 'C';
-our $VERSION = '1.6.1';
+our $VERSION = '1.6.2';
 our $CONFIG = '/etc/security-check/security.ini';
 our $STATE = '/var/lib/security-check';
 our $LOG = '/var/log/security-check';
@@ -144,6 +144,7 @@ sub defaults {
         SUID_ROOTS => [qw(/)],
         WEB_ROOTS => [],
         EXCLUDE_PATHS => [],
+        VOLATILE_PATHS => [],
         ALLOWED_UID0 => [qw(root)],
         ALLOWED_SSH_IPS => [],
         ALLOWED_REMOTE_IPS => [],
@@ -286,6 +287,11 @@ sub load_config {
                  WEB_CONFIG_PATHS WEB_CODE_ROOTS UPLOAD_ROOTS APACHE_LOG_DIRS APACHE_VHOST_DIRS)),
          $cfg{APACHE_DEFAULT_LOG_DIR}) {
         fail("Path must be absolute and not /: $_") unless m{\A/.}s;
+    }
+    for my $dir (@{$cfg{VOLATILE_PATHS}}) {
+        $dir =~ s{/+\z}{};
+        fail('VOLATILE_PATHS requires a literal absolute directory other than /')
+            unless $dir =~ m{\A(?:/(?!\.{1,2}(?:/|\z))[^/\x00-\x1f*?\[\]]+)+\z};
     }
     for (list('SUID_ROOTS')) { fail("Invalid SUID root: $_") unless m{\A/} }
     fail('MAIL_TO must be one email address') unless $cfg{MAIL_TO} =~ /\A(?:[\w.%+-]+@[a-zA-Z0-9.-]+)?\z/a;
@@ -498,15 +504,41 @@ sub baseline {
 # Keep the manifest and candidate review complete, including these rows.
 my %routine_rows;
 sub routine_data {
-    my ($path, $entry) = @_;
-    return 0 unless $path =~ m{\A/[a-zA-Z0-9_./+@%-]+\z};
+    my ($path, $entry, $explicit) = @_;
+    return 0 unless $explicit || $path =~ m{\A/[a-zA-Z0-9_./+@%-]+\z};
     return 0 if $entry->{'-'} && $entry->{'+'} && $entry->{'-'} ne $entry->{'+'};
     my ($type, $mode) = split /\|/, ($entry->{'+'} // $entry->{'-'});
+    if ($explicit && $type eq 'directory') {
+        return $path =~ m{/[a-f0-9]{1,64}\z}i && !(oct($mode) & 07002);
+    }
     return 0 unless $type =~ /^regular (?:empty )?file$/ && !(oct($mode) & 07113);
-    return 0 unless $path =~ m{/(?:[a-zA-Z0-9_-]+|[^/]+\.(?:log(?:\.\d+)?|txt|json|cache|css|png|jpe?g|woff2?))\z}i;
+    if ($explicit && $path =~ /\.php\z/i) {
+        return !!runtime_profile($path, $entry, $1) if $path =~ m{\A(.+?/data/cache/application)/};
+        return 0;
+    }
+    return 0 unless ($explicit && $path =~ m{/[a-zA-Z0-9_-]+\.repo\z}i)
+        || $path =~ m{/(?:[a-zA-Z0-9_-]+|[^/]+\.(?:log(?:\.\d+)?|txt|json|cache|css|png|jpe?g|woff2?))\z}i;
     return 1 unless $entry->{'+'};
     sysopen my $fh, $path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK or return 0;
     return 0 unless -f $fh;
+    if ($explicit) {
+        # Inspect the complete data file, including signatures across read boundaries.
+        my $sha = Digest::SHA->new(256);
+        my $tail = '';
+        my $first = 1;
+        while (1) {
+            my $n = read($fh, my $chunk, 65536);
+            return 0 unless defined $n;
+            last unless $n;
+            return 0 if $first && $chunk =~ /\A(?:#!|MZ|\x7fELF|\xca\xfe\xba\xbe)/;
+            $first = 0;
+            $sha->add($chunk);
+            my $window = $tail . $chunk;
+            return 0 if $window =~ /<\?(?:php|=)/i;
+            $tail = length($window) > 4 ? substr($window, -4) : $window;
+        }
+        return $sha->hexdigest eq $entry->{'+hash'};
+    }
     my $sample;
     return 0 unless defined read($fh, $sample, 65536);
     return 0 if $sample =~ /<\?(?:php|=)|\A(?:#!|MZ|\x7fELF|\xca\xfe\xba\xbe)/i;
@@ -605,12 +637,15 @@ sub directory_changes {
         my $action = $entry->{'-'} && $entry->{'+'} ? 'modified' : $entry->{'-'} ? 'removed' : 'added';
         my ($dir, $file) = $path =~ m{^(.*)/([^/]*)$};
         $dir ||= '/';
-        my $runtime = $path =~ m{/(?:data/(?:cache|logs)|tmp/assets)/|^/var/(?:cache|log)/};
+        my $raw = list('VOLATILE_PATHS') ? manifest_path($path) : undef;
+        my $explicit = defined($raw) && scalar grep { index($raw, "$_/") == 0 } list('VOLATILE_PATHS');
+        my $runtime = $explicit || $path =~ m{/(?:data/(?:cache|logs)|tmp/assets)/|^/var/(?:cache|log)/};
         my $category = $name eq 'privileged.tsv' ? 'privileged files'
                      : $path =~ m{(?:^|/)(?:etc|config)(?:/|$)|\.(?:conf|ini|cfg|service)$} ? 'configuration'
+                     : $explicit && $path =~ m{/(?:bin|sbin|libexec)/} ? 'programs'
                      : $runtime ? 'runtime data'
                      : $path =~ m{/(?:bin|sbin|libexec|lib\d*)/} ? 'programs' : 'files';
-        my $routine = $category eq 'runtime data' && routine_data($path, $entry);
+        my $routine = $category eq 'runtime data' && routine_data($explicit ? $raw : $path, $entry, $explicit);
         my ($type, $mode) = split /\|/, ($entry->{'+'} // '');
         my $critical = $name eq 'privileged.tsv' || ($action eq 'added' && $type =~ /^regular /
             && (oct($mode) & 0111) && ($runtime || $path =~ m{/(?:upload|uploads|tmp)/}));
