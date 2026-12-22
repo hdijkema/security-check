@@ -11,13 +11,14 @@ The tool is designed for Debian, Ubuntu and Linux Mint systems using Perl and Ba
 APT and the system journal. It runs locally as root and can be scheduled with
 cron. Findings go to a private audit log, with optional HTML reports and email.
 
-The current version is **1.3.0**, licensed under the [Apache License 2.0](LICENSE).
+The current version is **1.4.0**, licensed under the [Apache License 2.0](LICENSE).
 
 ## Contents
 
 - [Getting started](#getting-started)
 - [Configuration](#configuration)
 - [Creating a trusted baseline](#creating-a-trusted-baseline)
+- [Reviewing groups of findings](#reviewing-groups-of-findings)
 - [Running checks and reading results](#running-checks-and-reading-results)
 - [Scheduled monitoring](#scheduled-monitoring)
 - [What is checked](#what-is-checked)
@@ -283,6 +284,73 @@ Candidates are retained until the administrator removes them. There is no
 automatic approval or baseline retention policy. The candidate format is
 bound to the host's `/etc/machine-id` and the configuration used to create it.
 
+## Reviewing groups of findings
+
+Run a full scan after installing version 1.4.0. A completed scan with
+warnings (exit 1) is suitable for review. Resolve scan errors (exit 2)
+first. A quick scan never replaces the full review inventory.
+
+```bash
+sudo security-check.sh --full
+sudo security-check.sh --review-findings
+```
+
+Choose the number beside a group, for example
+`Extensions / /data/www/crm/data/upload/extensions`. Check the file count,
+detection rules and example against your deployment records. The group can
+include potential webshells in installer scripts and archive members. Verify
+the source and contents of those packages before accepting the group.
+
+| Key | Action |
+|---|---|
+| `L` | List items and optionally narrow the selection to one extension, file or source package |
+| `D` | Inspect individual findings and, for uploads, file hashes and permissions |
+| `A` | Accept exact matches without an expiry where permitted |
+| `T` | Accept the selected risks for 1 to 30 days |
+| `B` / `S` | Return to the group list or skip this group for this session |
+| `Q` | Quit while retaining confirmed decisions |
+
+Type `ACCEPT` to confirm the displayed selection. One confirmation records
+all selected findings separately and prints a batch ID. No directory is
+allowlisted. The scanner rechecks file hashes before saving. If a file,
+configuration or full inventory changed during review, start a fresh review
+after a new full scan. Scheduled scans can run while you read the menu.
+
+- Upload approvals include the exact path, SHA-256, mode, owner, group and
+  detection message. Archive members are bound to the outer file. New
+  content, permissions, names or detections require review. The scanner
+  reads the entire flagged file to obtain its hash, including files that
+  exceed the archive inspection limit.
+- SSH decisions apply to the exact user, address and trust classification.
+  The number of logins may change. SSH decisions and incomplete archive
+  inspections require a time limit.
+- CVEs are grouped by priority and origin. Vendor coverage is reviewed
+  separately. Both require a time limit. A different package version,
+  candidate, origin, urgency, patch status or KEV status triggers review
+  again. Acceptance never marks a vulnerability as fixed.
+- Integrity changes, symlinks, scanner errors, Apache activity and other
+  non-reviewable warnings retain their existing handling. Use the separate
+  [baseline procedure](#creating-a-trusted-baseline) for integrity changes.
+
+Run another full scan to refresh the reports. Exact accepted matches remain
+in the audit log and no longer contribute to the warning count. The console,
+email and HTML reports count pending, accepted and expired findings seen
+during that scan. Expired matches count as pending. The same stored approval
+can match again if a previous exact file version returns before expiry.
+
+```bash
+sudo security-check.sh --list-accepted
+sudo security-check.sh --list-accepted BATCH_ID
+sudo security-check.sh --revoke BATCH_ID
+```
+
+Replace `BATCH_ID` with the printed ID. To revoke one finding, use its full
+finding ID from the batch details instead. Revoke a decision before renewing
+it early. Decisions and review inventory are stored in the private state
+directory as `accepted.json` and `findings.json`. Acceptance and revocation
+are logged in `audit.log`. Neither command changes the approved baseline,
+the scanned files or the configuration.
+
 ## Running checks and reading results
 
 | Command | Purpose |
@@ -292,6 +360,9 @@ bound to the host's `/etc/machine-id` and the configuration used to create it.
 | `security-check.sh --candidate` | Create a full candidate inventory |
 | `security-check.sh --review ID` | Inspect a candidate or its differences |
 | `security-check.sh --approve ID SHA256` | Approve the reviewed candidate |
+| `security-check.sh --review-findings` | Review findings from the latest full scan in groups |
+| `security-check.sh --list-accepted [ID]` | List batches or inspect specific decisions |
+| `security-check.sh --revoke ID` | Revoke a batch or individual decision |
 | `security-check.sh --status` | Show the active baseline and available candidates |
 | `security-check.sh --check-config FILE` | Validate INI settings without running a scan |
 | `security-check.sh --help` | Show the command-line interface |

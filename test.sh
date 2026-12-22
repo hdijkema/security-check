@@ -421,6 +421,57 @@ run 0 --status
 has "Approved: $id"
 run 0 --quick
 run 0 --full
+# Accept one application group without approving any integrity changes.
+cp "$STATE/current" "$FIXTURE/pointer"
+ext="$FIXTURE/web/uploads/extensions"
+mkdir -p "$ext/Alpha" "$ext/Beta"
+echo '<?php echo "installer";' > "$ext/Alpha/install.php"
+echo '<?php eval($fixture);' > "$ext/Beta/install.php"
+run 1 --full
+has '4 pending'
+run 0 --review-findings <<< $'1\nl\n\nd\na\nno\nq'
+has 'Alpha (2)'
+has 'Beta (2)'
+has 'SHA256='
+run 0 --list-accepted
+has 'No accepted findings'
+echo 'changed' >> "$ext/Beta/install.php"
+run 2 --review-findings <<< $'1\na\nACCEPT'
+has 'Upload changed'
+run 0 --list-accepted
+has 'No accepted findings'
+run 1 --full
+run 0 --review-findings <<< $'1\na\nACCEPT'
+has 'Accepted batch'
+run 0 --list-accepted
+has 'count=4'
+batch=$(awk 'NR==1 {print $1}' "$FIXTURE/result")
+run 0 --list-accepted "$batch"
+has 'Alpha/install.php'
+run 0 --quick
+has '4 accepted'
+run 0 --full
+has '0 pending, 4 accepted'
+grep -q 'Accepted finding .*Possible PHP webshell' "$LOG/audit.log"
+chmod 700 "$ext/Alpha/install.php"
+run 1 --quick
+has 'Executable permission'
+has '3 pending, 2 accepted'
+echo '<?php echo "new";' > "$ext/Beta/new.php"
+run 1 --full
+has '5 pending, 2 accepted'
+run 0 --revoke "$batch"
+run 1 --full
+has '7 pending, 0 accepted'
+run 0 --review-findings <<< $'2\nl\n1\nt\n2\nACCEPT\nq'
+run 0 --list-accepted
+has 'count=2'
+perl -MJSON::PP -0777 -i -pe 'my $a=decode_json($_); $_->{until}=1 for values %{$a->{entries}}; $_=encode_json($a)' "$STATE/accepted.json"
+run 1 --quick
+has '2 expired'
+cmp "$STATE/current" "$FIXTURE/pointer"
+mv "$ext" "$FIXTURE/reviewed-extensions"
+echo 'PASS: finding batches, stale files, confirmation, revocation, expiry and baseline isolation'
 # Exercise the notifier on the same clean report twice without changing baseline scope.
 perl - "$FIXTURE" <<'PERL'
 require './security-check.sh';
@@ -502,6 +553,14 @@ run 1 --quick
 has 'INFO  SSH accepted login: user=root ip=192.0.2.129 count=1'
 has 'INFO  SSH accepted login: user=user ip=2001:db8:0:1::2 count=1'
 has 'WARN  SSH accepted login: user=user ip=192.0.2.127 count=2'
+run 1 --full
+run 0 --review-findings <<< $'1\nt\n7\nACCEPT'
+has 'Accepted batch'
+run 1 --quick
+has '0 pending, 1 accepted'
+sed -i 's/192.0.2.127/192.0.2.123/g' "$FIXTURE/bin/journalctl"
+run 1 --quick
+has 'WARN  SSH accepted login: user=user ip=192.0.2.123 count=2'
 echo 'ALLOWED_SSH_IPS=::1/129' >> "$CONFIG"
 run 2 --quick
 has 'Invalid ALLOWED_SSH_IPS'
@@ -569,6 +628,20 @@ if grep -Fq 'INFO  CVE detail:' "$FIXTURE/result"; then exit 1; fi
 has 'Additional CVE details in local report: 4'
 has 'Additional KEV findings by source:'
 [[ $(grep -c 'CVE-2025-1111' "$FIXTURE/result") == 1 ]]
+# Unchanged CVEs can be accepted together. KEV changes reopen both.
+run 0 --review-findings <<< $'1\nt\n7\nACCEPT\nq'
+has 'Accepted batch'
+cvebatch=$(sed -n 's/.*Accepted batch \([0-9a-f]*\).*/\1/p' "$FIXTURE/result")
+run 1 --full
+has 'VULNERABLE=0 UNVERIFIED=3'
+has '2 accepted'
+echo '{"vulnerabilities":[]}' > "$FIXTURE/kev"
+run 1 --full
+has 'VULNERABLE=2 UNVERIFIED=3'
+has '0 accepted'
+run 0 --revoke "$cvebatch"
+echo '{"vulnerabilities":[{"cveID":"CVE-2025-1111"}]}' > "$FIXTURE/kev"
+run 1 --full
 cp "$FIXTURE/details" "$FIXTURE/initial"
 printf 'CVE-2025-2222\n  installed: libx 1\n             (built from x 1)\n' >> "$FIXTURE/details"
 run 1 --full

@@ -184,6 +184,11 @@ Check that `Approved:` shows your ID. A clean scan includes
 
 ## 6. Check the results
 
+After establishing the baseline, run `sudo security-check.sh --full` and
+use `sudo security-check.sh --review-findings` to review known findings
+by group. See [reviewing groups of findings](README.md#reviewing-groups-of-findings)
+for selection, time limits and revocation.
+
 After the next quarter hour, look for a new entry with `mode=quick`.
 The log uses UTC timestamps. Press **q** to exit.
 

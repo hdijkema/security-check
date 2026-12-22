@@ -18,7 +18,7 @@ use Cwd 'abs_path';
 umask 0077;
 $ENV{PATH} = '/usr/sbin:/usr/bin:/sbin:/bin';
 $ENV{LC_ALL} = 'C';
-our $VERSION = '1.3.0';
+our $VERSION = '1.4.0';
 our $CONFIG = '/etc/security-check/security.ini';
 our $STATE = '/var/lib/security-check';
 our $LOG = '/var/log/security-check';
@@ -30,7 +30,12 @@ my $valid_id = qr/\A[0-9]{8}T[0-9]{6}Z-[a-zA-Z0-9]+\z/;
 my $valid_hash = qr/\A[a-f0-9]{64}\z/;
 
 sub note { say "INFO  @_" }
-sub finding { ++$warnings; say "WARN  @_" }
+our $upload_messages;
+sub finding {
+    if ($upload_messages) { push @$upload_messages, "@_"; return }
+    ++$warnings;
+    say "WARN  @_";
+}
 sub error { ++$errors; say "ERROR @_"; return }
 sub fail { die "@_\n" }
 sub utc { strftime($_[0] // '%FT%TZ', gmtime) }
@@ -514,6 +519,221 @@ sub journal {
                '--no-pager', '-q', '-o', 'cat', @units);
 }
 
+# Finding approvals are independent of baseline manifests. Only explicitly
+# supported detectors submit structured evidence here.
+my ($accepted, %observed, %matched, %expired);
+my $json = JSON::PP->new->canonical->ascii;
+
+sub review_state {
+    my ($name) = @_;
+    my $path = "$STATE/$name.json";
+    return {} unless -e $path || -l $path;
+    fail("Unsafe $name state") unless trusted($path);
+    my $data = $json->decode(contents($path));
+    fail("Invalid or foreign $name state") unless ref($data) eq 'HASH' && ($data->{host} // '') eq $host;
+    return $data;
+}
+
+sub save_review_state {
+    my ($name, $data) = @_;
+    $data->{host} = $host;
+    write_file("$work/$name", $json->encode($data));
+    rename "$work/$name", "$STATE/$name.json" or fail("Cannot save $name state");
+}
+
+sub reviewed {
+    my ($group, $part, $message, $temporary, $file) = @_;
+    my $item = { group => $group, part => $part, message => $message, temporary => $temporary ? 1 : 0 };
+    $item->{file} = $file if $file;
+    my $id = sha256_hex($json->encode($item));
+    $observed{$id} = $item;
+    my $entry = $accepted->{$id} or return 0;
+    fail('Invalid approval record') unless sha256_hex($json->encode($entry->{item})) eq $id
+        && defined($entry->{until}) && $entry->{until} =~ /^\d+$/ && (!$temporary || $entry->{until});
+    if ($entry->{until} && $entry->{until} <= time) {
+        $expired{$id} = 1;
+        return 0;
+    }
+    $matched{$id} = 1;
+    note("Accepted finding $id $message");
+    return 1;
+}
+
+sub file_evidence {
+    my ($path) = @_;
+    my @s = lstat $path;
+    return unless @s && S_ISREG($s[2]);
+    my $hash = file_hash($path) // return;
+    my @end = lstat $path;
+    return unless @end && join(':', @s[0,1,2,4,5,7,9,10]) eq join(':', @end[0,1,2,4,5,7,9,10]);
+    return { path => $path, sha256 => $hash, metadata => sprintf('%04o:%d:%d', $s[2] & 07777, @s[4,5]) };
+}
+
+sub review_upload {
+    my ($root, $path, $messages, $before) = @_;
+    return unless @$messages;
+    my $file = file_evidence($path);
+    my @now = lstat $path;
+    if (!$file || !@now || join(':', @$before[0,1,2,4,5,7,9,10]) ne join(':', @now[0,1,2,4,5,7,9,10])) {
+        finding($_) for @$messages;
+        return error('Cannot verify stable upload: ' . quoted($path));
+    }
+    for my $msg (@$messages) {
+        my ($rule) = split /: /, $msg, 2;
+        my ($group, $part) = (quoted($root) . " / $rule", quoted($path));
+        my $limited = $rule =~ /^Archive inspection incomplete/;
+        if ($rule =~ /^(?:Script-like filename|PHP opening tag|Possible PHP webshell)/
+            && $path =~ m{\A(.+?/(?:extensions?|installers?))/([^/]+)}i) {
+            $group = 'Extensions / ' . quoted($1);
+            $part = quoted($2);
+        }
+        finding($msg) unless reviewed($group, $part, $msg, $limited, $file);
+    }
+}
+
+sub review_prompt {
+    print $_[0];
+    my $line = <STDIN>;
+    return 'q' unless defined $line;
+    chomp $line;
+    return lc $line;
+}
+
+sub review_audit {
+    my ($action, $batch, $ids, $until) = @_;
+    write_file("$LOG/audit.log", "INFO  $action batch=$batch UTC=" . utc() .
+        " expires=$until findings=" . join(',', @$ids) . "\n", '>>');
+}
+
+sub list_or_revoke {
+    my ($mode, $target) = @_;
+    my %batches;
+    for my $id (sort keys %$accepted) {
+        my $entry = $accepted->{$id};
+        next if defined $target && $target ne $entry->{batch} && $target ne $id;
+        push @{$batches{$entry->{batch}}}, $id;
+    }
+    fail('Unknown approval or finding ID') if defined $target && !%batches;
+    say 'No accepted findings.' unless %batches;
+    for my $batch (sort keys %batches) {
+        my @ids = @{$batches{$batch}};
+        my $entry = $accepted->{$ids[0]};
+        if ($mode eq '--revoke') {
+            review_audit('revoking', $batch, \@ids, 0);
+            delete @$accepted{@ids};
+            save_review_state('accepted', { entries => $accepted });
+            say "Revoked $batch: " . scalar(@ids) . ' findings';
+            next;
+        }
+        my $expiry = $entry->{until} ? strftime('%FT%TZ', gmtime($entry->{until})) : 'never';
+        $expiry .= ' (expired)' if $entry->{until} && $entry->{until} <= time;
+        say "$batch  $entry->{item}{group}  count=" . scalar(@ids) . " expires=$expiry";
+        say "$_  $accepted->{$_}{item}{message}" for defined($target) ? @ids : ();
+    }
+    return 0;
+}
+
+sub review_findings {
+    my ($lock) = @_;
+    my $scan = review_state('findings');
+    fail('Run a complete --full scan before reviewing findings') unless $scan->{items};
+    fail('Configuration changed. Run --full again') unless $scan->{config} eq $config_hash;
+    my $items = $scan->{items};
+    my $snapshot = file_hash("$STATE/findings.json") // fail('Cannot verify review snapshot');
+    my $revision = $json->encode($accepted);
+    # Do not block scheduled scans while the operator reads the menu.
+    flock($lock, LOCK_UN) or fail('Cannot release scan lock');
+    local $| = 1;
+    say "Reviewable findings from full scan $scan->{utc}. Other checks and baseline changes remain separate.";
+    my %skip;
+    while (1) {
+        my %groups;
+        for my $id (sort keys %$items) {
+            next if $accepted->{$id} && (!$accepted->{$id}{until} || $accepted->{$id}{until} > time);
+            my $g = $items->{$id}{group};
+            push @{$groups{$g}}, $id unless $skip{$g};
+        }
+        my @groups = sort keys %groups;
+        last unless @groups;
+        say "\nGroup   Findings   Category";
+        printf "%5d   %8d   %s\n", $_ + 1, scalar(@{$groups{$groups[$_]}}), $groups[$_] for 0 .. $#groups;
+        my $choice = review_prompt('Group number or [Q]uit: ');
+        last if $choice eq 'q';
+        next unless $choice =~ /^[1-9]\d*$/ && $choice <= @groups;
+        my $group = $groups[$choice - 1];
+        my @ids = @{$groups{$group}};
+        while (@ids) {
+            my (%parts, %files, %rules);
+            my $temporary = 0;
+            for my $id (@ids) {
+                my $item = $items->{$id};
+                push @{$parts{$item->{part}}}, $id;
+                $files{$item->{file}{path}} = 1 if $item->{file};
+                $temporary ||= $item->{temporary};
+                my ($rule) = split /: /, $item->{message}, 2;
+                ++$rules{$rule} if $item->{file};
+            }
+            my @parts = sort keys %parts;
+            say "\n$group | " . scalar(@ids) . " findings | " . scalar(@parts) . ' items | ' . scalar(keys %files) . ' files';
+            say "  $rules{$_}  $_" for sort keys %rules;
+            say 'Example: ' . $items->{$ids[0]}{message};
+            say 'Risk acceptance only, maximum 30 days.' if $temporary;
+            my $cmd = review_prompt(($temporary ? '' : '[A]ccept exact matches  ') .
+                '[T]emporary  [L]ist/select item  [D]etails  [S]kip  [B]ack  [Q]uit: ');
+            return 0 if $cmd eq 'q';
+            last if $cmd eq 'b';
+            if ($cmd eq 's') { $skip{$group} = 1; last }
+            if ($cmd eq 'd') {
+                for my $id (@ids) {
+                    my $item = $items->{$id};
+                    say "$id  $item->{message}";
+                    say "  SHA256=$item->{file}{sha256} mode:uid:gid=$item->{file}{metadata}" if $item->{file};
+                }
+                next;
+            }
+            if ($cmd eq 'l') {
+                printf "%5d  %s (%d)\n", $_ + 1, $parts[$_], scalar(@{$parts{$parts[$_]}}) for 0 .. $#parts;
+                my $pick = review_prompt('Select one number or Enter to keep all: ');
+                @ids = @{$parts{$parts[$pick-1]}} if $pick =~ /^[1-9]\d*$/ && $pick <= @parts;
+                next;
+            }
+            next unless $cmd eq 't' || ($cmd eq 'a' && !$temporary);
+            my $days = 0;
+            if ($cmd eq 't') {
+                $days = review_prompt('Days (1-30): ');
+                next unless $days =~ /\A(?:[1-9]|[12]\d|30)\z/;
+            }
+            my $duration = $days ? "for $days days" : 'until revoked or changed';
+            next unless review_prompt("Type ACCEPT to accept " . scalar(@ids) . " findings $duration: ") eq 'accept';
+            flock($lock, LOCK_EX | LOCK_NB) or fail('Scan running. Retry review after completion');
+            my $current = review_state('accepted')->{entries} // {};
+            fail('Review data changed. Restart review') unless $revision eq $json->encode($current)
+                && (file_hash("$STATE/findings.json") // '') eq $snapshot
+                && (file_hash($CONFIG) // '') eq $config_hash;
+            my %checked;
+            my $until = $days ? time + 86400 * $days : 0;
+            my $batch = substr(sha256_hex(join(':', $$, time, @ids)), 0, 20);
+            for my $id (@ids) {
+                my $item = $items->{$id};
+                fail('Invalid finding digest') unless sha256_hex($json->encode($item)) eq $id;
+                if (my $file = $item->{file}) {
+                    my $now = $checked{$file->{path}} //= file_evidence($file->{path});
+                    fail('Upload changed. Run --full and review again') unless $now && $json->encode($now) eq $json->encode($file);
+                }
+                $accepted->{$id} = { batch => $batch, until => $until, item => $item };
+            }
+            review_audit('accepting', $batch, \@ids, $until);
+            save_review_state('accepted', { entries => $accepted });
+            $revision = $json->encode($accepted);
+            flock($lock, LOCK_UN) or fail('Cannot release scan lock');
+            say "Accepted batch $batch. Revoke with --revoke $batch";
+            last;
+        }
+    }
+    say 'No more unskipped groups. Run --full to refresh the report.';
+    return 0;
+}
+
 sub ssh_logs {
     return note('SSH journal scan disabled') unless list('SSH_UNITS');
     return error('Cannot read SSH journal') if journal(list('SSH_UNITS'));
@@ -533,7 +753,12 @@ sub ssh_logs {
         for my $user (sort keys %{$logins{$ip}}) {
             my $msg = 'SSH accepted login: user=' . quoted($user) . ' ip=' . quoted($ip)
                     . " count=$logins{$ip}{$user}";
-            trusted_login($ip) ? note($msg) : finding($msg);
+            my $trusted = trusted_login($ip);
+            my $pair = quoted($user) . ' from ' . quoted($ip);
+            if ((!$trusted || $user eq 'www-data') &&
+                reviewed("SSH / $pair", $pair, "SSH $pair trusted=$trusted", 1)) {
+                note("Reviewed $msg");
+            } else { $trusted ? note($msg) : finding($msg) }
         }
     }
 }
@@ -919,9 +1144,14 @@ sub upload_scan {
             return finding('Symlink in upload tree: ' . quoted($p)) if S_ISLNK($s[2]);
             return unless S_ISREG($s[2]);
             return if $type eq 'quick' && $s[9] < $cutoff && $s[10] < $cutoff;
-            finding('Executable permission in upload tree: ' . quoted($p)) if $s[2] & 0111;
-            my $kind = inspect_upload($p);
-            ++$formats{$kind} if defined $kind;
+            my @messages;
+            {
+                local $upload_messages = \@messages;
+                finding('Executable permission in upload tree: ' . quoted($p)) if $s[2] & 0111;
+                my $kind = inspect_upload($p);
+                ++$formats{$kind} if defined $kind;
+            }
+            review_upload($root, $p, \@messages, \@s);
         }, exclusions('UPLOAD_EXCLUDE_PATHS'));
         note("Upload formats: " . join(" ", map { "$_=$formats{$_}" } sort keys %formats)) if %formats;
         note("Upload tree checked ($type): " . quoted($root));
@@ -1181,14 +1411,20 @@ sub debian_report {
                 my $vendor = origin($policy->{$name}, $version);
                 next if $vendor eq 'Debian';
                 if ($vendor eq 'unknown') { $unmapped{$source} = 1; next }
-                $vendors{"$vendor/$source"} = 1;
+
                 my @targets = sort keys %{$policy->{$name}{candidates} // {}};
-                note("CVE detail: vendor=$vendor source=$source $name installed=$version candidate=" .
-                     (join(',', @targets) || 'unknown'));
+                my $detail = "vendor=$vendor source=$source $name installed=$version candidate=" .
+                     (join(',', @targets) || 'unknown');
+                push @{$vendors{"$vendor/$source"}}, $detail;
+                note("CVE detail: $detail");
             }
         }
     }
     note("APT origin unknown for " . scalar(keys %unmapped) . " installed source(s)") if %unmapped;
+    for my $key (keys %vendors) {
+        my ($vendor, $source) = split m{/}, $key, 2;
+        delete $vendors{$key} if reviewed("Vendor coverage / $vendor", $source, join('; ', sort @{$vendors{$key}}), 1);
+    }
     if (%vendors) {
         finding('UNVERIFIED vendor coverage; check vendor advisories for ' . scalar(keys %vendors) .
                 ' source(s): ' . join(', ', sort keys %vendors));
@@ -1206,6 +1442,14 @@ sub debian_report {
         }
         $groups->{$key} = $g;
         my $change = $initial ? 'initial' : !$old->{$key} ? 'new' : $g->{line} ne $previous ? 'changed' : 'unchanged';
+        my $priority_group = $g->{line} =~ / KEV=yes / ? 'KEV' : $g->{line} =~ / patch=UPDATE / ? 'Update available'
+                           : $g->{urgency} eq 'high' ? 'High urgency' : $status;
+        my ($origin) = $g->{line} =~ / origin=(\S+)/;
+        my $category = "CVEs / $priority_group / " . ($origin // 'unknown');
+        if (reviewed($category, $g->{source}, "$suite $g->{line}", 1)) {
+            ++$counts{accepted};
+            next;
+        }
         ++$changes{$change};
         ++$counts{$status};
         my $update = $g->{line} =~ / patch=UPDATE /;
@@ -1219,7 +1463,8 @@ sub debian_report {
     }
     my $summary = join(' ', (map { "$_=" . ($counts{$_} // 0) } qw(VULNERABLE UNVERIFIED UPDATE high KEV)),
                             (map { "$_=" . ($changes{$_} // 0) } qw(initial new changed resolved unchanged)));
-    keys(%$groups) ? finding("Debian CVEs: $summary") : note("Debian CVEs: $summary");
+    $summary .= " accepted=$counts{accepted}" if $counts{accepted};
+    ($counts{VULNERABLE} || $counts{UNVERIFIED}) ? finding("Debian CVEs: $summary") : note("Debian CVEs: $summary");
     my $shown = 0;
     my %critical;
     for my $row (sort { $a->[0] <=> $b->[0] || $a->[2] cmp $b->[2] } @rows) {
@@ -1315,6 +1560,8 @@ sub check {
         package_update_check();
         vulnerability_check();
     }
+    my $pending = keys(%observed) - keys(%matched);
+    note("Finding review: pending=$pending accepted=" . scalar(keys %matched) . " expired=" . scalar(keys %expired));
     say "SUMMARY warnings=$warnings errors=$errors";
     return $errors ? 2 : $warnings ? 1 : 0;
 }
@@ -1336,6 +1583,11 @@ sub concise_report {
         chomp;
         if (/^INFO  security-check /) { $header = $_; next }
         if (/^SUMMARY /) { $totals = $_; next }
+        if (/^INFO  Finding review: pending=(\d+) accepted=(\d+) expired=(\d+)/) {
+            push @actions, "Reviewable findings: $1 pending, $2 accepted, $3 expired." if $1 || $2;
+            push @actions, 'Run security-check.sh --review-findings as root to review the latest full scan.' if $1;
+            next;
+        }
         if (/^INFO  Full diff: /) { $diff = $_; next }
         if (/^INFO  Upload root: (.*)/) { $root = $1; next }
         if (/^INFO  Upload tree checked/) { undef $root; next }
@@ -1414,7 +1666,7 @@ sub concise_report {
     push @actions, "Review suspicious HTTP requests that returned 2xx." if $checks{apache};
     push @actions, "Review changes against the approved baseline before accepting them." if $checks{integrity};
     push @actions, "Review $cves{KEV} known exploited vulnerability records first." if $cves{KEV};
-    if (%cves) {
+    if ($cves{VULNERABLE} || $cves{UNVERIFIED}) {
         my $patch = $cves{UPDATE} ? "$cves{UPDATE} with matching updates" : "no matching update confirmed";
         push @actions, "Package review: $cves{VULNERABLE} reported vulnerable, $cves{UNVERIFIED} unverified, $patch.";
     }
@@ -1642,6 +1894,10 @@ sub report {
         print $log $_ or fail('Cannot append audit.log');
     }
     close $log or fail('Cannot append audit.log');
+    if ($type eq 'full') {
+        my $snapshot = $rc == 2 ? {} : { utc => utc(), config => $config_hash, items => \%observed };
+        save_review_state('findings', $snapshot);
+    }
     my $brief = concise_report($path);
     print $brief;
     if ($cfg{HTML_REPORT}) {
@@ -1660,6 +1916,7 @@ sub report {
 sub usage {
     print <<'HELP';
 Usage: security-check.sh --quick | --full | --candidate | --review ID
+       security-check.sh --review-findings | --list-accepted [ID] | --revoke ID
        security-check.sh --approve ID SHA256 | --status | --check-config FILE | --help
 Exit: 0 no warnings/success; 1 findings; 2 incomplete/error; 75 lock busy.
 Candidate is never automatically approved. Review and verify independently.
@@ -1697,6 +1954,14 @@ sub main {
     my $tmp = File::Temp->newdir('work.XXXXXXXX', DIR => $STATE);
     $work = "$tmp";
     fail('Unexpected arguments') if $mode =~ /^--(quick|full|candidate|status)$/ && @_ != 1;
+    if ($mode =~ /^--(?:quick|full|review-findings|list-accepted|revoke)$/) {
+        $accepted = review_state('accepted')->{entries} // {};
+        fail('Invalid approvals') unless ref($accepted) eq 'HASH';
+        fail('Unexpected arguments') if @_ > 2 || ($mode eq '--review-findings' && @_ != 1);
+        return review_findings($lock) if $mode eq '--review-findings';
+        fail('Provide a batch or finding ID') if $mode eq '--revoke' && !defined $id;
+        return list_or_revoke($mode, $id) if $mode eq '--list-accepted' || $mode eq '--revoke';
+    }
     return report($1) if $mode =~ /^--(quick|full)$/;
     if ($mode eq '--candidate') {
         # File::Temp also uses underscores, which candidate IDs cannot contain.
