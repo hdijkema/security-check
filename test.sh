@@ -11,7 +11,7 @@ SCRIPT=$PWD/security-check.sh
 umask 077
 perl -c "$SCRIPT"
 perl -c ./configure.sh
-FIXTURE=$(mktemp -d)
+FIXTURE=$(mktemp -d /tmp/security-check.XXXXXXXX)
 trap 'rm -rf -- "$FIXTURE"' EXIT
 # Exercise binary collisions and verified uploads independently of host services.
 perl - "$FIXTURE" <<'PERL'
@@ -102,6 +102,22 @@ mkdir -p "$FIXTURE/bin" "$FIXTURE/host"/{etc/logrotate.d,usr/local/sbin,var/lib,
 perl - "$FIXTURE" > "$FIXTURE/install-output" <<'PERL'
 package Installer;
 require './install.pl';
+{
+    my @calls;
+    local *SecurityCheckRelease::run = sub { push @calls, [@_] };
+    local *SecurityCheckRelease::html_available = sub { 1 };
+    install_html_dependency();
+    die if @calls;
+    local *SecurityCheckRelease::html_available = sub { 0 };
+    install_html_dependency(1);
+    die if @calls;
+    install_html_dependency();
+    die unless @calls == 2 && $calls[0][0] eq '/usr/bin/apt-get' && $calls[0][-1] eq 'libhtml-parser-perl'
+        && $calls[1][1] eq '-MHTML::Entities';
+    local *SecurityCheckRelease::run = sub { die "APT failed" };
+    eval { install_html_dependency() };
+    die unless $@ =~ /APT failed/ && umask() == 0077;
+}
 package Updater;
 require './update.pl';
 use strict;
@@ -119,6 +135,8 @@ sub read_test {
     local $/;
     return <$fh>;
 }
+# No package manager calls in the fixture, including when a module is missing.
+local *SecurityCheckRelease::html_available = sub { 1 };
 my @files = release_files($root);
 validate_release(@files);
 Installer::install_release($root);
@@ -141,7 +159,15 @@ my $changed = read_test($scanner);
 my $missing = $files[2][1];
 rename $missing, "$dir/logrotate" or die $!;
 die unless release_differs(@files);
-update_release($root, {'--dry-run' => 1});
+{
+    no warnings 'once';
+    my @checks;
+    local *install_html_dependency = sub { push @checks, $_[0]; die "Mock package failure" unless $_[0] };
+    update_release($root, {'--dry-run' => 1});
+    eval { update_release($root, {}) };
+    die unless $@ =~ /Mock package failure/ && @checks == 2 && $checks[0] && !$checks[1];
+    die unless read_test($scanner) eq $changed && read_test($config) eq $local;
+}
 die if -e "$root/var/lib/security-check/update-backups" || -e $missing;
 {
     open my $lock, '>', "$root/var/lib/security-check/lock" or die $!;
@@ -225,12 +251,15 @@ DISCOVERED=$FIXTURE/discovered.ini
 "$SCRIPT" --check-config "$DISCOVERED"
 INTERACTIVE=$FIXTURE/interactive.ini
 # Default interactive workflow: accept discovery and leave email empty.
-printf '\n\n' | "$PWD/configure.sh" --output "$INTERACTIVE" > "$FIXTURE/wizard-output" 2>&1
+printf '\n\n\n' | "$PWD/configure.sh" --output "$INTERACTIVE" > "$FIXTURE/wizard-output" 2>&1
 cmp "$DISCOVERED" "$INTERACTIVE"
 grep -Fq 'Discovery summary' "$FIXTURE/wizard-output"
 grep -Fq 'Customize paths and advanced checks first?' "$FIXTURE/wizard-output"
-printf '\nadmin@example.org\ny\n' | "$PWD/configure.sh" --output "$FIXTURE/mail.ini" > "$FIXTURE/mail-output" 2>&1
-grep -qx 'MAIL_ATTACH=1' "$FIXTURE/mail.ini"
+printf '\nadmin@example.org\ny\ny\ny\ny\ny\n%s/reports\n7\n' "$FIXTURE" | "$PWD/configure.sh" --output "$FIXTURE/mail.ini" > "$FIXTURE/mail-output" 2>&1
+for setting in MAIL_ATTACH=1 MAIL_FORMAT=html MAIL_MODE=findings MAIL_DAILY=1 HTML_REPORT=1 HTML_RETENTION_DAYS=7; do
+    grep -qx "$setting" "$FIXTURE/mail.ini"
+done
+"$SCRIPT" --check-config "$FIXTURE/mail.ini"
 # Discover actual directives in a temporary web server configuration tree.
 WEB_FIXTURE=$FIXTURE/web-discovery
 mkdir -p "$WEB_FIXTURE/etc/apache2/sites-enabled" \
@@ -326,6 +355,9 @@ chmod 600 "$CONFIG"
 # filesystem traversal, config, baseline, log, lock and scanning code.
 cat > "$FIXTURE/run.pl" <<'PERL'
 require './security-check.sh';
+# Namespace root sees the host-owned sticky /tmp as uid 65534.
+my $parent_check = \&safe_report_parent;
+*safe_report_parent = sub { $_[0] eq '/tmp' && -k '/tmp' || $parent_check->(@_) };
 my $fixture = shift;
 $CONFIG = "$fixture/security.ini";
 $STATE = "$fixture/state";
@@ -392,6 +424,9 @@ run 0 --full
 # Exercise the notifier on the same clean report twice without changing baseline scope.
 perl - "$FIXTURE" <<'PERL'
 require './security-check.sh';
+# Namespace root sees the host-owned sticky /tmp as uid 65534.
+my $parent_check = \&safe_report_parent;
+*safe_report_parent = sub { $_[0] eq '/tmp' && -k '/tmp' || $parent_check->(@_) };
 my $dir = shift;
 $STATE = "$dir/state";
 my @mail;
@@ -410,8 +445,49 @@ for my $mode (qw(summary findings full)) {
     die unless @mail == ($mode eq 'summary' ? 2 : 1);
     @mail = ();
 }
+load_config("$dir/mail.ini");
+my $sample = "INFO  security-check 1 host=<server> mode=full UTC=now\nWARN  Possible PHP webshell pattern: <img src=x>&\"'\nSUMMARY warnings=1 errors=0\n";
+write_file("$dir/mail-report", $sample);
+notify_mail(1, 'full', "$dir/mail-report");
+my $msg = $mail[0];
+die unless $msg =~ /multipart\/mixed/ && $msg =~ /multipart\/alternative/ && $msg =~ /text\/plain/;
+my ($html64) = $msg =~ m{text/html; charset=UTF-8\nContent-Transfer-Encoding: base64\n\n([a-zA-Z0-9+/=\n]+)};
+my $html = MIME::Base64::decode_base64($html64);
+die unless $html =~ /&lt;img src=x&gt;&amp;/ && $html =~ /&lt;server&gt;/ && $html !~ /<img|<server>/;
+my ($txt64) = $msg =~ m{filename="security-check-full.txt"\nContent-Transfer-Encoding: base64\n\n([a-zA-Z0-9+/=\n]+)};
+die unless MIME::Base64::decode_base64($txt64) eq $sample;
+my $reports = "$dir/reports";
+save_html('full', $html);
+die unless private_dir($reports) && contents("$reports/latest-full.html") eq $html;
+die unless ((stat "$reports/latest-full.html")[2] & 0777) == 0600;
+my ($old) = glob "$reports/security-check-full-*.html";
+my $foreign = "$reports/security-check-full-20000101T000000Z-" . ('a' x 64) . '.html';
+write_file($foreign, 'unrelated');
+utime 1, 1, $foreign, $old;
+save_html('quick', $html);
+die if -e $old || !-f $foreign || !-f "$reports/latest-full.html" || !-f "$reports/latest-quick.html";
+save_html('quick', $html);
+unlink "$reports/latest-quick.html" or die;
+write_file("$reports/latest-quick.html", 'unrelated');
+eval { save_html('quick', $html) };
+die unless $@ =~ /Unsafe HTML report destination/ && contents("$reports/latest-quick.html") eq 'unrelated';
+symlink $reports, "$dir/link-reports" or die;
+write_file("$dir/mail-config", "[security-check]\nHTML_REPORT=1\nHTML_REPORT_DIR=$dir/link-reports\n");
+load_config("$dir/mail-config");
+eval { save_html('quick', $html) };
+die unless $@ =~ /private and root-owned/;
+for my $bad ('HTML_REPORT_DIR=/tmp/../etc', 'MAIL_FORMAT=xml', 'HTML_RETENTION_DAYS=0', 'HTML_REPORT=2') {
+    write_file("$dir/mail-config", "[security-check]\n$bad\n");
+    eval { load_config("$dir/mail-config") };
+    die "Invalid setting accepted: $bad" unless $@;
+}
+print "PASS: HTML escaping, multipart email, attachment, report permissions and retention\n";
 PERL
 cp "$CONFIG" "$FIXTURE/base.ini"
+printf 'HTML_REPORT=1\nHTML_REPORT_DIR=%s/local\n' "$FIXTURE" >> "$CONFIG"
+run 1 --quick
+grep -q 'Review required' "$FIXTURE/local/latest-quick.html"
+cp "$FIXTURE/base.ini" "$CONFIG"
 sed -i 's/^SSH_UNITS=$/SSH_UNITS=ssh.service/' "$CONFIG"
 printf 'ALLOWED_SSH_IPS=192.0.2.128/25\nALLOWED_SSH_IPS=2001:db8:0:1::/64\n' >> "$CONFIG"
 cat > "$FIXTURE/bin/journalctl" <<'MOCK'

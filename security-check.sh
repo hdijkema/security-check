@@ -18,7 +18,7 @@ use Cwd 'abs_path';
 umask 0077;
 $ENV{PATH} = '/usr/sbin:/usr/bin:/sbin:/bin';
 $ENV{LC_ALL} = 'C';
-our $VERSION = '1.2.1';
+our $VERSION = '1.3.0';
 our $CONFIG = '/etc/security-check/security.ini';
 our $STATE = '/var/lib/security-check';
 our $LOG = '/var/log/security-check';
@@ -161,6 +161,10 @@ sub defaults {
         MAIL_REPEAT => 0,
         MAIL_ATTACH => 0,
         MAIL_MODE => 'summary',
+        MAIL_FORMAT => 'text',
+        HTML_REPORT => 0,
+        HTML_REPORT_DIR => '/var/log/security-check/reports',
+        HTML_RETENTION_DAYS => 30,
         MAIL_DAILY => 0,
         CVE_KEV_FILE => '',
         CHECK_DPKG => 1,
@@ -251,14 +255,16 @@ sub load_config {
     my $data = contents($file);
     $config_hash = sha256_hex($data);
     %cfg = parse_ini($data);
-    for (qw(SSH_LOOKBACK_MIN FULL_LOOKBACK_MIN SSH_FAIL_THRESHOLD LOG_TAIL_LINES WEB_MAX_BYTES
+    for (qw(HTML_RETENTION_DAYS SSH_LOOKBACK_MIN FULL_LOOKBACK_MIN SSH_FAIL_THRESHOLD LOG_TAIL_LINES WEB_MAX_BYTES
             SCAN_TIMEOUT UPLOAD_LOOKBACK_MIN UPLOAD_SAMPLE_BYTES APACHE_5XX_THRESHOLD
             APT_MAX_INDEX_AGE_HOURS UPDATE_MAX_LINES CVE_TIMEOUT CVE_MAX_LINES)) {
         fail("Invalid numeric setting: $_") unless $cfg{$_} =~ /\A[1-9][0-9]{0,8}\z/;
     }
-    for (qw(MAIL_REPEAT MAIL_DAILY MAIL_ATTACH CHECK_DPKG CHECK_UPDATES CHECK_CVE CHECK_TEMP CHECK_OUTBOUND APACHE_AUTO_LOGS UPLOAD_QUICK)) {
+    for (qw(HTML_REPORT MAIL_REPEAT MAIL_DAILY MAIL_ATTACH CHECK_DPKG CHECK_UPDATES CHECK_CVE CHECK_TEMP CHECK_OUTBOUND APACHE_AUTO_LOGS UPLOAD_QUICK)) {
         fail("Invalid switch: $_") unless $cfg{$_} =~ /\A[01]\z/;
     }
+    fail('Invalid MAIL_FORMAT') unless $cfg{MAIL_FORMAT} =~ /\A(?:text|html)\z/;
+    fail('Invalid HTML_REPORT_DIR') unless $cfg{HTML_REPORT_DIR} =~ m{\A(?:/(?!\.{1,2}(?:/|\z))[^/\x00-\x1f]+)+\z};
     fail('Invalid MAIL_MODE') unless $cfg{MAIL_MODE} =~ /\A(summary|findings|full)\z/;
     fail('Invalid CVE_KEV_FILE') if length($cfg{CVE_KEV_FILE}) && $cfg{CVE_KEV_FILE} !~ m{\A/.};
     %verified_paths = ();
@@ -1446,6 +1452,109 @@ sub concise_report {
     return join("\n", @out) . "\n";
 }
 
+sub html_report {
+    my ($text, $type, $status) = @_;
+    eval { require HTML::Entities; 1 } or fail('HTML reporting requires libhtml-parser-perl');
+    my ($header, $totals, @lines) = split /\n/, $text;
+    my ($warnings, $errors) = $totals =~ /warnings=(\d+) errors=(\d+)/;
+    my ($title, $accent, $tint) = $status == 2 ? ('Scan incomplete', '#982c32', '#fff0ef')
+        : $status ? ('Review required', '#904400', '#fff4da') : ('No findings', '#086451', '#e4f6ed');
+    $header =~ s/^INFO  security-check \S+ host=//;
+    $header =~ s/ mode=\w+ UTC=/ | /;
+    my $escape = sub { HTML::Entities::encode_entities($_[0], q{<>&"'}) };
+    $header = $escape->($header);
+    my $mode = uc $type;
+    my $metrics = 'Totals unavailable';
+    if (defined $warnings) {
+        $metrics = "$warnings warning" . ($warnings == 1 ? '' : 's') .
+            " &nbsp; &middot; &nbsp; $errors error" . ($errors == 1 ? '' : 's');
+    }
+    my $html = <<"HTML";
+<!doctype html>
+<html lang="en"><head><meta charset="utf-8"><meta name="generator" content="security-check"><meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Security review | $header</title>
+<style>\@media print {body,main{background:white!important;padding:0!important}h2{break-after:avoid}p{break-inside:avoid}}</style>
+</head><body style="margin:0;background:#edf2f5;color:#21374a;font:15px/1.5 Arial,sans-serif">
+<main style="max-width:760px;margin:auto;background:#fff;padding:5%;overflow-wrap:anywhere">
+<div style="color:#136360;font-size:12px;letter-spacing:1.5px;font-weight:bold">SECURITY CHECK &nbsp; / &nbsp; $mode SCAN</div>
+<p style="color:#486176;margin:4px 0 18px">$header</p>
+<div style="padding:16px 20px;background:$tint;border-left:5px solid $accent">
+<h1 style="font-size:25px;color:$accent;margin:0">$title</h1>
+<div style="font-weight:bold">$metrics</div></div>
+HTML
+    my $color = '#33566c';
+    my $step = 0;
+    for my $line (@lines) {
+        next unless length $line;
+        if ($line eq 'What to review' || $line =~ /^\[([^\]]+)\]$/) {
+            my $heading = $line eq 'What to review' ? $line : $1;
+            $color = $heading =~ /^(Inspect first|Errors)$/ ? '#982c32'
+                   : $heading eq 'What to review' ? '#086451' : '#33566c';
+            $html .= qq{<h2 style="margin:24px 0 8px;padding-top:10px;border-top:1px solid #d5e0e6;color:$color;font-size:18px">}
+                   . $escape->($heading) . "</h2>\n";
+            next;
+        }
+        my $prefix = '';
+        if ($line =~ s/^- //) { $prefix = '<b>' . ++$step . '.</b> &nbsp;' }
+        elsif ($line =~ s/^(WARN|ERROR|INFO) +//) {
+            my $label = $1;
+            my $ink = $label eq 'ERROR' ? '#982c32' : $label eq 'WARN' ? '#904400' : '#476175';
+            $prefix = qq{<b style="color:$ink;font-size:12px">$label</b> &nbsp;};
+        }
+        $html .= qq{<p style="margin:6px 0;word-break:break-word">$prefix} . $escape->($line) . "</p>\n";
+    }
+    return $html . "</main></body></html>\n";
+}
+
+sub safe_report_parent {
+    my @s = lstat $_[0];
+    return @s && S_ISDIR($s[2]) && !$s[4] && (!($s[2] & 0022) || ($s[2] & 01000));
+}
+
+sub own_html_report {
+    my ($path) = @_;
+    return 0 unless trusted($path);
+    my $fh = input($path);
+    my $start;
+    return defined read($fh, $start, 160) && $start =~ /\A<!doctype html>\n<html lang="en"><head><meta charset="utf-8"><meta name="generator" content="security-check">/;
+}
+
+sub save_html {
+    my ($type, $html) = @_;
+    my $dir = $cfg{HTML_REPORT_DIR};
+    my $parent = '';
+    for my $component (split m{/}, substr($dir, 1)) {
+        $parent .= "/$component";
+        last if $parent eq $dir;
+        fail("Unsafe HTML report parent: $parent") unless safe_report_parent($parent);
+    }
+    unless (-e $dir) {
+        mkdir($dir, 0700) or fail("Cannot create HTML report directory: $!");
+    }
+    fail("HTML report directory must be private and root-owned: $dir") unless private_dir($dir);
+    my $latest = "$dir/latest-$type.html";
+    fail('Unsafe HTML report destination') if -l $latest || (-e $latest && !own_html_report($latest));
+    my $tmp = File::Temp->new(DIR => $dir, TEMPLATE => '.report-XXXXXXXX');
+    print $tmp $html or fail('Cannot write HTML report');
+    close $tmp or fail('Cannot close HTML report');
+    my $stamp = utc('%Y%m%dT%H%M%SZ');
+    my $archive = "$dir/security-check-$type-$stamp-" . sha256_hex($html) . '.html';
+    # Publish complete files only. Repeated identical scans in one second share a copy.
+    link($tmp->filename, $archive) or
+        (trusted($archive) && (file_hash($archive) // '') eq sha256_hex($html))
+        or fail('Cannot archive HTML report');
+    rename($tmp->filename, $latest) or fail('Cannot publish HTML report');
+    my $cutoff = time - 86400 * $cfg{HTML_RETENTION_DAYS};
+    opendir my $dh, $dir or fail('Cannot list HTML reports');
+    while (my $name = readdir $dh) {
+        next unless $name =~ /\Asecurity-check-(?:quick|full)-\d{8}T\d{6}Z-([0-9a-f]{64})\.html\z/;
+        my ($hash, $path) = ($1, "$dir/$name");
+        next unless (lstat $path)[9] < $cutoff && own_html_report($path);
+        next unless (file_hash($path) // '') eq $hash;
+        unlink $path or fail('Cannot expire HTML report');
+    }
+}
+
 sub notify_mail {
     my ($status, $type, $report) = @_;
     return unless length $cfg{MAIL_TO};
@@ -1475,13 +1584,27 @@ sub notify_mail {
     local $SIG{PIPE} = 'IGNORE';
     my $name = hostname();
     $name =~ s/[\r\n]//g;
+    $body .= "Review root-only report on host $name: $LOG/audit.log\n";
+    my $html = $cfg{MAIL_FORMAT} eq 'html' ? html_report($body, $type, $status) : undef;
     my $mail = open_mail();
     print $mail "To: $cfg{MAIL_TO}\nSubject: security-check $name $type status=$status\n";
     my $boundary = "security-check-$$";
     if ($attach) {
         print $mail "MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=\"$boundary\"\n\n--$boundary\n";
     }
-    print $mail "Content-Type: text/plain; charset=UTF-8\n\n${body}Review root-only report on host $name: $LOG/audit.log\n";
+    if (defined $html) {
+        my $alt = "alternatives-$$";
+        print $mail "MIME-Version: 1.0\n" unless $attach;
+        print $mail "Content-Type: multipart/alternative; boundary=\"$alt\"\n\n";
+        for my $format (qw(plain html)) {
+            my $content = $format eq 'plain' ? $body : $html;
+            print $mail "--$alt\nContent-Type: text/$format; charset=UTF-8\n",
+                "Content-Transfer-Encoding: base64\n\n", encode_base64($content);
+        }
+        print $mail "--$alt--\n";
+    } else {
+        print $mail "Content-Type: text/plain; charset=UTF-8\n\n$body";
+    }
     if ($attach) {
         print $mail "\n--$boundary\nContent-Type: text/plain; charset=UTF-8\n",
             "Content-Disposition: attachment; filename=\"security-check-$type.txt\"\n",
@@ -1519,7 +1642,17 @@ sub report {
         print $log $_ or fail('Cannot append audit.log');
     }
     close $log or fail('Cannot append audit.log');
-    print concise_report($path);
+    my $brief = concise_report($path);
+    print $brief;
+    if ($cfg{HTML_REPORT}) {
+        eval { save_html($type, html_report($brief, $type, $rc)); 1 } or do {
+            my $message = "ERROR HTML report failed: $@";
+            print STDERR $message;
+            write_file("$LOG/audit.log", $message, '>>');
+            write_file($path, $message, '>>');
+            $rc = 2;
+        };
+    }
     notify_mail($rc, $type, $path);
     return $rc;
 }

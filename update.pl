@@ -5,7 +5,7 @@ use warnings;
 use feature 'say';
 use FindBin qw($RealBin);
 use lib $RealBin;
-use SecurityCheckRelease qw(release_files run install_file validate_source);
+use SecurityCheckRelease qw(release_files run install_file validate_source install_html_dependency);
 use Fcntl qw(:flock O_CREAT O_WRONLY O_NOFOLLOW);
 use File::Compare 'compare';
 use File::Basename 'dirname';
@@ -25,7 +25,7 @@ Update an existing security-check installation from the files in the same
 source directory as this script.
 
 Options:
-  --dry-run        Validate and show the planned update without changing files.
+  --dry-run        Show planned file and dependency changes without installing them.
   --force          Reinstall identical files or allow installing an older
                    version. Use only after reviewing the release carefully.
   --help, -h       Show this help text.
@@ -144,6 +144,7 @@ sub update_release {
         die "Refusing downgrade from $installed to $proposed; use --force\n"
             if version_is_older($proposed, $installed);
         if ($installed eq $proposed && !release_differs(@files)) {
+            install_html_dependency($options->{'--dry-run'});
             say "Version $proposed is already up to date.";
             return;
         }
@@ -153,6 +154,7 @@ sub update_release {
     say 'Files to update:';
     say "  $_->[0] -> $_->[1]" for @files;
     say "Preserved: $config, state, candidates, baseline and logs";
+    install_html_dependency($options->{'--dry-run'});
     if ($options->{'--dry-run'}) {
         say 'Dry run complete; no files changed.';
         return;

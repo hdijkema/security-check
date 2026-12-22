@@ -5,7 +5,7 @@ use Exporter 'import';
 use File::Basename 'dirname';
 use File::Temp;
 
-our @EXPORT_OK = qw(release_files run available install_file validate_source);
+our @EXPORT_OK = qw(release_files run available install_file validate_source install_html_dependency);
 
 # Both entry points use the same release files. Only a fresh installation
 # installs security.ini, which belongs to the administrator after that.
@@ -27,6 +27,28 @@ sub run {
 sub available {
     my ($name) = @_;
     return scalar grep { -f "$_/$name" && -x _ } split /:/, $ENV{PATH};
+}
+
+sub html_available { return eval { require HTML::Entities; 1 } }
+
+sub install_html_dependency {
+    my ($dry_run) = @_;
+    return if html_available();
+    if ($dry_run) {
+        print "Would install libhtml-parser-perl for HTML reporting.\n";
+        return;
+    }
+    die "Missing dependency: apt-get\n" unless available('apt-get');
+    print "Installing HTML::Entities from the Debian package libhtml-parser-perl.\n";
+    # Package scripts need normal system file permissions.
+    my $mask = umask 0022;
+    my $ok = eval {
+        run('/usr/bin/apt-get', 'install', '-y', '--no-remove', '--no-install-recommends', 'libhtml-parser-perl');
+        run('/usr/bin/perl', '-MHTML::Entities', '-e', '1');
+        1;
+    };
+    umask $mask;
+    die $@ unless $ok;
 }
 
 # Stage on the destination filesystem. A hard link prevents clobbering a

@@ -12,6 +12,8 @@ $ENV{LC_ALL} = 'C';
 our %settings = (
     GITEA_UNITS => ['gitea.service'], WEB_SERVICE_USERS => ['www-data'],
     CHECK_OUTBOUND => 0, OUTBOUND_MODE => 'likely-outbound', MAIL_TO => '', MAIL_ATTACH => 0,
+    MAIL_FORMAT => 'text', MAIL_MODE => 'summary', MAIL_DAILY => 0,
+    HTML_REPORT => 0, HTML_REPORT_DIR => '/var/log/security-check/reports', HTML_RETENTION_DAYS => 30,
     CHECK_DPKG => 1, CHECK_UPDATES => 1, CHECK_CVE => 0, CHECK_TEMP => 1,
     APACHE_AUTO_LOGS => 1, UPLOAD_QUICK => 1,
 );
@@ -265,8 +267,22 @@ sub wizard {
     print STDERR "Email is optional and requires a working local sendmail-compatible mail transfer agent.\n";
     $settings{MAIL_TO} = prompt('Single notification email address [empty]: ');
     fail('Invalid email address') unless $settings{MAIL_TO} =~ /^(?:[\w.%+-]+@[a-zA-Z0-9.-]+)?$/a;
-    $settings{MAIL_ATTACH} = yes('Attach the current scan report (may contain sensitive data)?', 0)
-        if length $settings{MAIL_TO};
+    if (length $settings{MAIL_TO}) {
+        $settings{MAIL_ATTACH} = yes('Attach the current scan report (may contain sensitive data)?', 0);
+        if (yes('Send HTML email with a plain-text alternative?', 0)) {
+            $settings{MAIL_FORMAT} = 'html';
+            $settings{MAIL_MODE} = yes('Include grouped findings and file paths in the email?', 1) ? 'findings' : 'summary';
+        }
+        $settings{MAIL_DAILY} = yes('Also send the first clean full scan of each UTC day?', 0);
+    }
+    if (yes('Save private HTML reports locally?', 0)) {
+        $settings{HTML_REPORT} = 1;
+        my $dir = prompt("Private report directory [$settings{HTML_REPORT_DIR}]: ");
+        $settings{HTML_REPORT_DIR} = $dir if length $dir;
+        my $days = prompt('Keep archived HTML reports for how many days? [30]: ');
+        fail('Invalid retention period') if length($days) && $days !~ /\A[1-9][0-9]{0,8}\z/;
+        $settings{HTML_RETENTION_DAYS} = $days if length $days;
+    }
 }
 
 sub main {
@@ -367,9 +383,15 @@ MAIL_TO=VALUE
 MAIL_ATTACH=VALUE
 MAIL_REPEAT=0
 # summary, findings or full (includes the current report as an attachment).
-MAIL_MODE=summary
+MAIL_MODE=VALUE
+MAIL_FORMAT=VALUE
 # Also send the first clean full scan of each UTC day.
-MAIL_DAILY=0
+MAIL_DAILY=VALUE
+
+# Private local HTML reports are independent of email.
+HTML_REPORT=VALUE
+HTML_REPORT_DIR=VALUE
+HTML_RETENTION_DAYS=VALUE
 
 # Only these account names may legitimately have numeric UID 0.
 ALLOWED_UID0=root

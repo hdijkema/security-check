@@ -9,9 +9,9 @@ vulnerability reporting.
 
 The tool is designed for Debian, Ubuntu and Linux Mint systems using Perl and Bash,
 APT and the system journal. It runs locally as root and can be scheduled with
-cron. Findings are reported in a private audit log and, optionally, by email.
+cron. Findings go to a private audit log, with optional HTML reports and email.
 
-The current version is **1.2.1**, licensed under the [Apache License 2.0](LICENSE).
+The current version is **1.3.0**, licensed under the [Apache License 2.0](LICENSE).
 
 ## Contents
 
@@ -63,6 +63,11 @@ less install.pl SecurityCheckRelease.pm
 sudo apt install cron perl bash coreutils findutils grep sed gawk diffutils util-linux iproute2 logrotate
 sudo ./install.pl
 ```
+
+The installer checks for `HTML::Entities` and installs `libhtml-parser-perl`
+through APT if missing. The HTML renderer uses this module to escape data
+such as filenames and log entries. Plain-text operation still works without
+the module. To install just this dependency, run `sudo ./install.pl --html-deps`.
 
 The installer creates the necessary directories, copies the scanner and
 configuration wizard, and installs the logrotate configuration. It leaves
@@ -663,6 +668,7 @@ MAIL_TO=admin@example.org
 MAIL_ATTACH=0
 MAIL_REPEAT=0
 MAIL_MODE=summary
+MAIL_FORMAT=text
 MAIL_DAILY=0
 ```
 
@@ -680,7 +686,10 @@ Set `MAIL_REPEAT=1` to receive every alerting scan.
 
 Set `MAIL_DAILY=1` to also send the first clean full scan of each UTC day.
 This uses existing scan schedules. Quick scans with no findings stay silent.
-The configurator asks for the recipient and whether to attach the report.
+The configurator asks about attachments, HTML email and daily delivery.
+`MAIL_FORMAT=html` sends both plain-text and HTML versions of the same
+message. A mail client can choose the version it supports. The optional
+attachment stays plain text.
 The local mail transfer agent sets the sender address. If your relay requires
 a specific sender, see [Configure Postfix sender rewriting](INSTALL.md#optional-postfix-sender-rewriting)
 for a `sender_canonical_maps` example.
@@ -692,6 +701,47 @@ entries are excluded. Reports may contain sensitive data, so enable this
 only for a trusted mailbox and mail route.
 
 Mail acceptance by the local MTA does not guarantee delivery.
+
+### HTML reports
+
+Local reports and HTML email are independent and disabled by default.
+For grouped HTML email and private local reports, edit the existing keys
+in `/etc/security-check/security.ini`. Add missing keys once on upgrades.
+
+```ini
+MAIL_TO=admin@example.org
+MAIL_FORMAT=html
+MAIL_MODE=findings
+MAIL_ATTACH=0
+HTML_REPORT=1
+HTML_REPORT_DIR=/var/log/security-check/reports
+HTML_RETENTION_DAYS=30
+```
+
+Every quick or full scan writes its grouped English report, including clean
+scans and scans whose email is suppressed. Open `latest-quick.html` or
+`latest-full.html` in the report directory. Each page contains the scan status,
+a review checklist when applicable and grouped findings. Pages are
+self-contained and require no scripts, external stylesheets or web server.
+
+Use a dedicated directory outside web roots and monitored trees. The scanner
+creates the last component if missing. It must be root-owned with mode
+`0700`. Reports use mode `0600`. Never publish them in a public directory.
+Each scan also archives a timestamped HTML copy. During subsequent scans,
+the scanner expires its own archives older than `HTML_RETENTION_DAYS`
+(a positive integer) after verifying their names, generator marker and
+content hashes. The latest reports and audit log are retained independently.
+Disabling local reports stops both generation and expiry.
+
+Validate your settings and run a scan before relying on scheduled delivery.
+
+```bash
+sudo security-check.sh --check-config /etc/security-check/security.ini
+sudo security-check.sh --quick
+sudo ls -l /var/log/security-check/reports/
+```
+
+### Installed files and logs
 
 The installer uses the following locations.
 
@@ -728,6 +778,11 @@ Run the updater from the new source directory.
 sudo ./update.pl --dry-run
 sudo ./update.pl
 ```
+
+The updater checks for the same HTML dependency as the installer. If it is
+missing, `--dry-run` reports the package without installing it. A real update
+runs APT before replacing program files, including a dependency check when
+the release files already match. Program rollback does not undo APT changes.
 
 The updater validates the source, release version and compatibility of the
 existing configuration. It takes the scan lock and creates a private rollback

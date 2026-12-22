@@ -13,6 +13,10 @@ sudo apt install cron perl bash coreutils findutils grep sed gawk diffutils util
 sudo ./install.pl
 ```
 
+The installer uses APT to install `libhtml-parser-perl` if Perl cannot load
+`HTML::Entities`. No direct CPAN installation is required. Existing systems
+receive the same dependency check through `sudo ./update.pl`.
+
 The installer leaves automatic scans off. If it reports an error, stop
 and resolve it before continuing.
 
@@ -26,6 +30,12 @@ The wizard looks for websites, upload folders and logs on your computer.
 Read the suggestions. Press **Enter** to accept them, or type **yes** to
 customize them. Leave the email address blank unless you have set up local
 mail delivery.
+
+Choose HTML email to receive a formatted message with a plain-text fallback.
+Include grouped findings only when your mailbox is suitable for private
+paths and findings. You can also enable local HTML reports without email.
+The default directory is `/var/log/security-check/reports`, with 30 days
+of archive retention. See [HTML reports](README.md#html-reports) for settings.
 
 The wizard saves a new file. Check it before making it active.
 
