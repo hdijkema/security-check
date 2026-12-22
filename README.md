@@ -11,7 +11,7 @@ The tool is designed for Debian, Ubuntu and Linux Mint systems using Perl and Ba
 APT and the system journal. It runs locally as root and can be scheduled with
 cron. Findings go to a private audit log, with optional HTML reports and email.
 
-The current version is **1.6.0**, licensed under the [Apache License 2.0](LICENSE).
+The current version is **1.6.1**, licensed under the [Apache License 2.0](LICENSE).
 
 ## Contents
 

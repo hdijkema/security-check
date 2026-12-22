@@ -20,3 +20,6 @@
 - English code/docs; Dutch replies.
   Update docs for behavior changes only.
   No commits/push/releases without authorization.
+- Bump the patch version once per completed code change
+  in security-check.sh and README.md unless the user
+  requests a different version.
