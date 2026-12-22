@@ -379,6 +379,8 @@ CVE_TIMEOUT=300
 CVE_MAX_LINES=500
 # Optional root-owned local CISA KEV JSON catalog.
 # CVE_KEV_FILE=/etc/security-check/known_exploited_vulnerabilities.json
+# Optional HTTPS lookup of php.net changelogs for Sury PHP on Debian.
+PHP_UPSTREAM_CHECK=0
 CHECK_TEMP=VALUE
 UPLOAD_QUICK=VALUE
 

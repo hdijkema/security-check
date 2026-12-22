@@ -11,7 +11,7 @@ The tool is designed for Debian, Ubuntu and Linux Mint systems using Perl and Ba
 APT and the system journal. It runs locally as root and can be scheduled with
 cron. Findings go to a private audit log, with optional HTML reports and email.
 
-The current version is **1.6.2**, licensed under the [Apache License 2.0](LICENSE).
+The current version is **1.6.3**, licensed under the [Apache License 2.0](LICENSE).
 
 ## Contents
 
@@ -766,6 +766,7 @@ CHECK_CVE=1
 CVE_BACKEND=auto
 CVE_TIMEOUT=300
 CVE_MAX_LINES=500
+PHP_UPSTREAM_CHECK=0
 # CVE_KEV_FILE=/etc/security-check/known_exploited_vulnerabilities.json
 ```
 
@@ -803,7 +804,37 @@ resolution. The UPDATE, high urgency and KEV counts overlap status counts.
 A higher version alone never confirms a fix. Sury PHP, MariaDB vendor builds
 and other third-party packages need their own advisory review. A coverage
 warning lists detected third-party sources even if Debian reports no CVEs
-for them. This scanner does not fetch third-party advisories.
+for them. This scanner does not fetch vendor advisories.
+
+#### Sury PHP on Debian
+
+With `CHECK_CVE=1`, a full Debian scan groups Sury PHP builds by source
+branch under **PHP packages**. Check the installed version, local APT
+candidate and outstanding versus accepted CVEs. A newer Sury candidate
+(`APT=update-available`) means a package upgrade is available. It does
+not establish which CVEs it fixes. A candidate from another repository
+is shown separately. Review updates and end-of-life warnings with
+`security-check.sh --review-findings`.
+
+The built-in [PHP support dates](https://www.php.net/supported-versions.php)
+and [end-of-life information](https://www.php.net/eol.php) cover upstream
+PHP through 8.6. For `upstream=EOL`, check whether your vendor still
+provides security backports or plan a migration.
+
+Optionally set `PHP_UPSTREAM_CHECK=1` in `/etc/security-check/security.ini`.
+This requires Perl HTTPS support (`libio-socket-ssl-perl` and
+`ca-certificates` on Debian). Each full scan requests the public
+[PHP 7](https://www.php.net/ChangeLog-7.php) or
+[PHP 8](https://www.php.net/ChangeLog-8.php) changelog once per installed
+Sury major version. No package list or CVE IDs are sent. The scan reports
+an error if it cannot read the relevant branch.
+
+`php.net-matches` counts tracked CVEs mentioned on that branch, including
+accepted ones. See `php.net-releases` in the audit log for the releases
+that mention a CVE. A match can reopen a previously accepted finding.
+This supplements the Debian inventory without discovering additional CVEs.
+Missing references, higher versions and upstream releases cannot establish
+the patch status of a Sury build. Check the vendor changelog separately.
 
 Optionally supply a local CISA Known Exploited Vulnerabilities JSON catalog
 with a `vulnerabilities` array of `cveID` records. Keep it current separately,

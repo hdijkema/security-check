@@ -18,6 +18,10 @@ perl - "$FIXTURE" <<'PERL'
 use strict;
 use warnings;
 require './security-check.sh';
+die unless php_support('7.4', '2026-12-22') eq 'EOL';
+die unless php_support('8.2', '2026-12-31') eq 'supported-through-2026-12-31';
+die unless php_support('8.2', '2027-01-01') eq 'EOL';
+die unless php_support('9.0', '2027-01-01') eq 'unknown';
 my $dir = shift;
 my $file = "$dir/test.php";
 my $php = '<?php echo "installer"; ?>';
@@ -366,6 +370,7 @@ require './security-check.sh';
 my $parent_check = \&safe_report_parent;
 *safe_report_parent = sub { $_[0] eq '/tmp' && -k '/tmp' || $parent_check->(@_) };
 my $fixture = shift;
+*php_changelog = sub { contents("$fixture/php-$_[0]") };
 *mountinfo_handle = sub { -f "$fixture/mountinfo" ? input("$fixture/mountinfo") : undef };
 $CONFIG = "$fixture/security.ini";
 $STATE = "$fixture/state";
@@ -782,7 +787,11 @@ else
         [[ $package == external ]] && repo=packages
         echo "$package:"
         echo "  Installed: $version"
-        echo "  Candidate: 2"
+        if [[ $source == php8.2 && -f ${0%/*}/../php-8 ]]; then
+            echo "  Candidate: 8.2.10-1+0~sury.org+1"
+        else
+            echo "  Candidate: 2"
+        fi
         echo " *** $version 500"
         echo "        500 https://$repo.example $suite/main amd64 Packages"
         echo "     2 500"
@@ -794,7 +803,7 @@ chmod 700 "$FIXTURE/bin/"{debsecan,dpkg-query,apt-cache}
 cat > "$FIXTURE/installed" <<'PKG'
 installed liba shared 1 1
 installed libb shared 1 1
-installed php8.2-cli php8.2 8.2+0~sury.org+1 8.2
+installed php8.2-cli php8.2 8.2.9-1+0~sury.org+1 8.2
 installed mariadb-server mariadb 1:11.4+maria~deb12 11
 installed external other 9 9
 installed libx x 1 1
@@ -809,6 +818,7 @@ while read -r status name source version srcver; do
     fi
 done < "$FIXTURE/installed" > "$FIXTURE/details"
 run 1 --full
+has 'Sury PHP 8.2: installed=8.2.9-1+0~sury.org+1 candidate=2 APT=other-origin(Debian)'
 has 'VULNERABLE=2 UNVERIFIED=3 UPDATE=1 high=5 KEV=5 initial=5 new=0'
 has 'VULNERABLE CVE-2025-1111 source=shared urgency=high KEV=yes patch=UPDATE'
 has 'https://security-tracker.debian.org/tracker/CVE-2025-1111'
@@ -865,6 +875,22 @@ grep -q 'Debian CVEs:' "$FIXTURE/mail"
 echo preserved > "$FIXTURE/mail"
 run 1 --full
 grep -qx preserved "$FIXTURE/mail"
+# A Sury candidate and an upstream CVE reference do not prove a vendor fix.
+echo 'PHP_UPSTREAM_CHECK=1' >> "$CONFIG"
+cat > "$FIXTURE/php-8" <<'HTML'
+<section class="version" id="8.3.2">CVE-2025-1111</section>
+<section class="version" id="8.2.10">CVE-2025-1111</section>
+HTML
+run 1 --full
+has 'WARN  Sury PHP 8.2: installed=8.2.9-1+0~sury.org+1 candidate=8.2.10-1+0~sury.org+1 APT=update-available'
+has 'unverified=1 accepted=0 php.net-matches=1'
+grep -Eq 'UNVERIFIED CVE-2025-1111 source=php8.2 .*patch=unconfirmed php.net-releases=8.2.10 ' "$LOG/audit.log"
+cp "$STATE"/cve-*.json "$FIXTURE/last-cve"
+echo 'bad response' > "$FIXTURE/php-8"
+run 2 --full
+cmp "$STATE"/cve-*.json "$FIXTURE/last-cve"
+has 'Cannot verify php.net changelog for PHP 8.2'
+has 'unverified=1 accepted=0 php.net-matches=unknown'
 echo '{}' > "$FIXTURE/kev"
 run 2 --full
 has 'Cannot read trusted CISA KEV catalog'

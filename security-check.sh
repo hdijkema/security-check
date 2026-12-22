@@ -18,7 +18,7 @@ use Cwd 'abs_path';
 umask 0077;
 $ENV{PATH} = '/usr/sbin:/usr/bin:/sbin:/bin';
 $ENV{LC_ALL} = 'C';
-our $VERSION = '1.6.2';
+our $VERSION = '1.6.3';
 our $CONFIG = '/etc/security-check/security.ini';
 our $STATE = '/var/lib/security-check';
 our $LOG = '/var/log/security-check';
@@ -178,6 +178,7 @@ sub defaults {
         APT_MAX_INDEX_AGE_HOURS => 48,
         UPDATE_MAX_LINES => 200,
         CHECK_CVE => 0,
+        PHP_UPSTREAM_CHECK => 0,
         CVE_BACKEND => 'auto',
         CVE_TIMEOUT => 300,
         CVE_MAX_LINES => 500,
@@ -266,7 +267,7 @@ sub load_config {
             APT_MAX_INDEX_AGE_HOURS UPDATE_MAX_LINES CVE_TIMEOUT CVE_MAX_LINES)) {
         fail("Invalid numeric setting: $_") unless $cfg{$_} =~ /\A[1-9][0-9]{0,8}\z/;
     }
-    for (qw(HTML_REPORT MAIL_REPEAT MAIL_DAILY MAIL_ATTACH CHECK_DPKG CHECK_UPDATES CHECK_CVE CHECK_TEMP CHECK_OUTBOUND APACHE_AUTO_LOGS UPLOAD_QUICK)) {
+    for (qw(HTML_REPORT MAIL_REPEAT MAIL_DAILY MAIL_ATTACH CHECK_DPKG CHECK_UPDATES CHECK_CVE PHP_UPSTREAM_CHECK CHECK_TEMP CHECK_OUTBOUND APACHE_AUTO_LOGS UPLOAD_QUICK)) {
         fail("Invalid switch: $_") unless $cfg{$_} =~ /\A[01]\z/;
     }
     fail('Invalid MAIL_FORMAT') unless $cfg{MAIL_FORMAT} =~ /\A(?:text|html)\z/;
@@ -1711,6 +1712,54 @@ sub classify_cve {
     return $status;
 }
 
+sub php_changelog {
+    my ($major) = @_;
+    require HTTP::Tiny;
+    my $http = HTTP::Tiny->new(verify_SSL => 1, timeout => 12, max_redirect => 0, max_size => 8*1024*1024);
+    local $SIG{ALRM} = sub { die "PHP changelog timeout\n" };
+    alarm 20;
+    my $response = eval { $http->get("https://www.php.net/ChangeLog-$major.php") };
+    alarm 0;
+    return unless $response;
+    return $response->{success} ? $response->{content} : undef;
+}
+
+sub php_fixes {
+    my ($major, $html) = @_;
+    my %fix;
+    for (split /<section\b/, $html // '') {
+        next unless /^\s+class="version" id="($major\.\d{1,2})\.(\d{1,4})"/;
+        my ($branch, $patch) = ($1, $2);
+        my ($body, $end) = split m{</section>}, $_, 2;
+        next unless defined $end;
+        while ($body =~ /\b(CVE-\d{4}-\d{4,12})\b/g) {
+            # Keep all references, including later corrections to a fix.
+            $fix{$branch}{$1}{$patch} = 1;
+        }
+    }
+    return \%fix;
+}
+
+sub php_support {
+    my ($branch, $today) = @_;
+    # Upstream dates only. Do not extrapolate to unlisted future branches.
+    my %end = ('8.2'=>'2026-12-31', '8.3'=>'2027-12-31', '8.4'=>'2028-12-31',
+               '8.5'=>'2029-12-31', '8.6'=>'2030-12-31');
+    return 'EOL' if $branch =~ /^(?:5\.6|7\.[0-4]|8\.[01])$/;
+    return 'unknown' unless $end{$branch};
+    return $today gt $end{$branch} ? 'EOL' : "supported-through-$end{$branch}";
+}
+
+sub php_candidate {
+    my ($policy, $installed, $candidate) = @_;
+    return 'unknown' if $candidate eq 'unknown' || $candidate eq '(none)';
+    return 'same-version' if $candidate eq $installed;
+    my $from = origin($policy, $candidate);
+    return "other-origin($from)" unless $from eq 'Sury';
+    my $rc = run("$work/php-compare", 'dpkg', '--compare-versions', $installed, 'lt', $candidate);
+    return $rc == 0 ? 'update-available' : $rc == 1 ? 'not-newer' : 'unknown';
+}
+
 sub debian_report {
     my ($suite) = @_;
     my $groups = debsecan_entries(contents("$work/cve"), $suite);
@@ -1719,7 +1768,7 @@ sub debian_report {
     my $file = "$STATE/cve-$suite.json";
     my $initial = !-e $file;
     my $old = $initial ? {} : decode_json(contents($file));
-    my (%counts, %changes, @rows, %vendors, %unmapped);
+    my (%counts, %changes, @rows, %vendors, %unmapped, %php, %upstream);
     for my $source (keys %$packages) {
         for my $name (keys %{$packages->{$source}}) {
             for my $version (keys %{$packages->{$source}{$name}}) {
@@ -1728,6 +1777,13 @@ sub debian_report {
                 if ($vendor eq 'unknown') { $unmapped{$source} = 1; next }
 
                 my @targets = sort keys %{$policy->{$name}{candidates} // {}};
+                if ($vendor eq 'Sury' && $source =~ /^php(5\.6|[78]\.\d{1,2})$/) {
+                    my $branch = $1;
+                    my $candidate = @targets == 1 ? $targets[0] : 'unknown';
+                    my $pair = "installed=$version candidate=$candidate";
+                    my $from = origin($policy->{$name}, $candidate);
+                    $php{$branch}{pairs}{$pair}{$from} //= php_candidate($policy->{$name}, $version, $candidate);
+                }
                 my $detail = "vendor=$vendor source=$source $name installed=$version candidate=" .
                      (join(',', @targets) || 'unknown');
                 push @{$vendors{"$vendor/$source"}}, $detail;
@@ -1744,6 +1800,18 @@ sub debian_report {
         finding('UNVERIFIED vendor coverage; check vendor advisories for ' . scalar(keys %vendors) .
                 ' source(s): ' . join(', ', sort keys %vendors));
     }
+    my $incomplete;
+    if ($cfg{PHP_UPSTREAM_CHECK}) {
+        for my $branch (sort keys %php) {
+            my ($major) = split /\./, $branch;
+            next unless $major =~ /^[78]$/;
+            $upstream{$major} //= php_fixes($major, scalar eval { php_changelog($major) });
+            unless ($upstream{$major}{$branch}) {
+                $incomplete = 1;
+                error("Cannot verify php.net changelog for PHP $branch. Check HTTPS access and Perl TLS support.");
+            }
+        }
+    }
     my %all = (%$old, %$groups);
     for my $key (sort keys %all) {
         my $g = $all{$key};
@@ -1755,6 +1823,16 @@ sub debian_report {
             push @rows, [3, 'resolved', ($status eq 'REMOVED' ? "REMOVED $key" : $g->{line})];
             next;
         }
+        my ($major, $minor) = $g->{source} =~ /^php(\d+)\.(\d+)$/;
+        my $branch = defined $major ? "$major.$minor" : '';
+        my $sury = $php{$branch} && $status eq 'UNVERIFIED' && $g->{line} =~ / origin=Sury /;
+        if ($sury && $upstream{$major}{$branch}) {
+            if (my $refs = $upstream{$major}{$branch}{$g->{id}}) {
+                my $versions = join(',', map { "$branch.$_" } sort { $a <=> $b } keys %$refs);
+                $g->{line} =~ s/( patch=\S+)/$1 php.net-releases=$versions/;
+                ++$php{$branch}{references};
+            }
+        }
         $groups->{$key} = $g;
         my $change = $initial ? 'initial' : !$old->{$key} ? 'new' : $g->{line} ne $previous ? 'changed' : 'unchanged';
         my $priority_group = $g->{line} =~ / KEV=yes / ? 'KEV' : $g->{line} =~ / patch=UPDATE / ? 'Update available'
@@ -1763,8 +1841,10 @@ sub debian_report {
         my $category = "CVEs / $priority_group / " . ($origin // 'unknown');
         if (reviewed($category, $g->{source}, "$suite $g->{line}", 1)) {
             ++$counts{accepted};
+            ++$php{$branch}{accepted} if $sury;
             next;
         }
+        ++$php{$branch}{pending} if $sury;
         ++$changes{$change};
         ++$counts{$status};
         my $update = $g->{line} =~ / patch=UPDATE /;
@@ -1772,9 +1852,27 @@ sub debian_report {
         ++$counts{KEV} if $g->{line} =~ / KEV=yes /;
         ++$counts{high} if $g->{urgency} eq 'high';
         my $priority = $update ? 1 : $g->{urgency} eq 'high' ? 2 :
+                       $sury ? ($g->{line} =~ /php\.net-releases=/ ? 3 : 4) :
                        $change =~ /^(new|changed)$/ ? 3 : 4;
         $priority -= 5 if $g->{line} =~ /KEV=yes/;
         push @rows, [$priority, $change, $g->{line}];
+    }
+    for my $branch (sort keys %php) {
+        my $data = $php{$branch};
+        my $support = php_support($branch, substr(utc(), 0, 10));
+        my @pairs;
+        for my $pair (sort keys %{$data->{pairs}}) {
+            push @pairs, map { "$pair APT=$_" } sort values %{$data->{pairs}{$pair}};
+        }
+        my $text = "Sury PHP $branch: " . join('; ', @pairs) . " upstream=$support";
+        my $review = $support eq 'EOL' || $text =~ /APT=update-available/;
+        my $warn = $review && !reviewed('PHP packages / Sury', $branch, $text, 1);
+        $text .= ' unverified=' . ($data->{pending} // 0) . ' accepted=' . ($data->{accepted} // 0);
+        if ($cfg{PHP_UPSTREAM_CHECK}) {
+            my ($major) = split /\./, $branch;
+            $text .= ' php.net-matches=' . ($upstream{$major}{$branch} ? ($data->{references} // 0) : 'unknown');
+        }
+        $warn ? finding($text) : note($text);
     }
     my $summary = join(' ', (map { "$_=" . ($counts{$_} // 0) } qw(VULNERABLE UNVERIFIED UPDATE high KEV)),
                             (map { "$_=" . ($changes{$_} // 0) } qw(initial new changed resolved unchanged)));
@@ -1805,6 +1903,7 @@ sub debian_report {
     my $digest = Digest::SHA->new(256);
     $digest->add($groups->{$_}{line}, "\n") for sort keys %$groups;
     note('CVE snapshot ' . $digest->hexdigest);
+    return note('Previous CVE history retained because PHP coverage is incomplete') if $incomplete;
     write_file("$work/cve.json", encode_json($groups));
     rename "$work/cve.json", $file or fail('Cannot save CVE history');
 }
@@ -1898,7 +1997,7 @@ sub concise_report {
     my (%installers, %checks, %vendor, %cves, %login, %uploads, @actions);
     my $fh = input($path);
     my ($header, $totals, $diff, $root, %rows, %counts, %limits, %hidden);
-    my @sections = ('Critical', 'Errors', 'Security updates', 'Integrity', 'Access', 'Web activity', 'Uploads', 'Other', 'Coverage');
+    my @sections = ('Critical', 'Errors', 'Security updates', 'PHP packages', 'Integrity', 'Access', 'Web activity', 'Uploads', 'Other', 'Coverage');
     while (<$fh>) {
         chomp;
         if (/^INFO  security-check /) { $header = $_; next }
@@ -1926,6 +2025,7 @@ sub concise_report {
         ++$checks{access} if /^WARN  SSH accepted login/;
         ++$checks{apache} if /^WARN  Apache: /;
         ++$checks{errors} if /^ERROR /;
+        ++$checks{php} if /^WARN  Sury PHP /;
         if (/^WARN  (?:Script-like filename in upload tree|PHP opening tag in upload content \(any extension\)): (.+)/) {
             my $file = $1;
             if ($file =~ m{^(.+?/(?:extensions?|installers?))/([^/]+)/}i) {
@@ -1937,9 +2037,10 @@ sub concise_report {
             }
             $uploads{$file} = 1 unless $file =~ /!/;
         }
-        next unless /^(?:WARN  |ERROR |INFO  (?:Integrity:|Apache probes:|Upload formats:|SSH accepted|Apache log checked:|Debian CVEs:|Additional KEV|Additional CVE|CVE resolved:|Verified upload path))/;
+        next unless /^(?:WARN  |ERROR |INFO  (?:Sury PHP |Integrity:|Apache probes:|Upload formats:|SSH accepted|Apache log checked:|Debian CVEs:|Additional KEV|Additional CVE|CVE resolved:|Verified upload path))/;
         my $section = /^INFO  Additional KEV/ || /^WARN  (?:VULNERABLE|UNVERIFIED) \S+ source=\S+ urgency=\S+ KEV=yes/ ? 'Critical'
                     : /^ERROR / ? 'Errors'
+                    : /^(?:INFO|WARN)  Sury PHP / ? 'PHP packages'
                     : /^WARN  (?:CRITICAL |Possible PHP webshell|Embedded executable|Executable content|Suspicious .* polyglot|Unexpected UID 0|\/etc\/ld.so.preload|privileged.tsv differs|Upload exception hash mismatch)/ ? 'Critical'
                     : /^(?:INFO|WARN)  (?:Debian CVEs:|Additional CVE|CVE resolved:|UNVERIFIED|VULNERABLE|\d+ pending package action)/ ? 'Security updates'
                     : /^(?:INFO|WARN)  (?:Integrity:|Configuration differs)/ ? 'Integrity'
@@ -1987,6 +2088,7 @@ sub concise_report {
     push @actions, "Review flagged HTTP responses and unusual probe activity in the access logs." if $checks{apache};
     push @actions, "Review individual file changes. The approved baseline remains unchanged." if $checks{integrity};
     push @actions, "Review $cves{KEV} known exploited vulnerability records first." if $cves{KEV};
+    push @actions, "Review Sury PHP updates or upstream support expiry (affected branches: $checks{php}). Check vendor patches separately." if $checks{php};
     if ($cves{VULNERABLE} || $cves{UNVERIFIED}) {
         my $patch = $cves{UPDATE} ? "$cves{UPDATE} with matching updates" : "no matching update confirmed";
         push @actions, "Package review: $cves{VULNERABLE} reported vulnerable, $cves{UNVERIFIED} unverified, $patch.";
@@ -2003,7 +2105,7 @@ sub concise_report {
         unshift @{$rows{'Security updates'}}, ['', 'Check vendor advisories: ' .
             join(', ', map { "$_ ($vendor{$_})" } @top) . $more];
     }
-    my %budget = ('Security updates' => 16, Integrity => 10, Access => 7, 'Web activity' => 8, Uploads => 8, Other => 6, Coverage => 6);
+    my %budget = ('Security updates' => 16, 'PHP packages' => 8, Integrity => 10, Access => 7, 'Web activity' => 8, Uploads => 8, Other => 6, Coverage => 6);
     for my $section (@sections) {
         my $rows = $rows{$section} or next;
         @$rows = sort { ($a->[1] =~ /^INFO/ ? 1 : 0) <=> ($b->[1] =~ /^INFO/ ? 1 : 0) } @$rows if $section eq 'Integrity';
