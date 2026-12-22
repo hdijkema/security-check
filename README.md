@@ -33,7 +33,9 @@ The current version is **1.2.1**, licensed under the [Apache License 2.0](LICENS
 ### Requirements
 
 - A trusted Debian-family Linux system with Perl, Bash, GNU coreutils and findutils,
-  journalctl, dpkg and APT. Install cron for scheduled scans.
+  journalctl, dpkg and APT. Use the full `perl` package for the core modules
+  including `IO::Uncompress::Unzip`, `IO::Uncompress::Gunzip` and `JSON::PP`.
+  Install cron for scheduled scans.
 - Root privileges for installation and scanning.
 - A local sendmail-compatible mail transfer agent if email alerts are wanted.
 - Optional distribution-specific tools for vulnerability reporting.
@@ -368,9 +370,20 @@ integrity manifest root.
 
 ### Accounts, SSH and network activity
 
-Successful root SSH logins are reported. With a non-empty
-`ALLOWED_SSH_IPS` list, successful logins from other addresses also produce
-warnings. Failed-login detection counts journal messages, with a default
+List trusted SSH source addresses or networks, one per line.
+
+```ini
+ALLOWED_SSH_IPS=192.0.2.10
+ALLOWED_SSH_IPS=198.51.100.0/25
+ALLOWED_SSH_IPS=2001:db8:1234::/48
+```
+
+Accepted SSH logins are grouped by user and address with a count. Trusted
+sources produce `INFO`, including for root. Every other source produces
+`WARN`. **An empty list warns on all accepted logins.** CIDR applies only
+to SSH. The outbound peer list still uses exact addresses.
+
+Failed-login detection counts journal messages, with a default
 threshold of 20 over the configured lookback window. Check that the configured
 `SSH_UNITS` actually contain authentication messages on your system.
 
@@ -430,7 +443,9 @@ manual review.
 
 Apache common/combined access-log formats enable additional reporting of
 suspicious requests with a 2xx response and excessive 5xx responses. The
-default 5xx threshold is 50 per log tail. These patterns indicate activity to
+scanner groups other probes separately and shows up to three examples per
+group with the method, matched fragment and status. Query values and full
+URLs are omitted. The default 5xx threshold is 50 per log tail. These patterns indicate activity to
 investigate and can also occur during legitimate requests or application
 errors. See the [Apache log documentation](https://httpd.apache.org/docs/current/en/logs.html#virtualhost).
 
@@ -440,10 +455,21 @@ parameters and obfuscation in PHP-like files. Files above `WEB_MAX_BYTES`
 
 ### Upload directories and code permissions
 
-The upload scan checks for script-like names, server control files such as
-`.htaccess` and `.user.ini`, executable permission bits, symlinks and PHP
-opening tags in the first `UPLOAD_SAMPLE_BYTES` bytes of regular files
-(default 64 KiB), including files with non-PHP extensions.
+Add application storage directories to `UPLOAD_ROOTS`, including EspoCRM
+attachment directories. The scanner checks script-like names, server control
+files such as `.htaccess` and `.user.ini`, executable permissions and symlinks.
+It inspects the first `UPLOAD_SAMPLE_BYTES` bytes (default 64 KiB) by content,
+including extensionless files. Checks cover executable signatures, shebangs,
+PHP tags in text and signs of embedded code in images, PDFs and binary data.
+An isolated PHP tag in binary data is insufficient to identify a script.
+
+ZIP (including OOXML and ODF) and gzip entries are inspected in memory.
+No files are extracted to disk. Each outer archive has limits of 8 MiB
+input, 16 MiB total decompressed data, 256 entries, two archive layers and
+three seconds. The scanner flags incomplete inspections, suspicious member
+names and Office macro projects. Recognized RAR, 7z, bzip2, xz and tar
+containers are reported as unsupported. These signature checks can miss
+other formats, obfuscation and payloads beyond the sampled prefix.
 
 Quick checks sample files whose modification or change time falls within
 `UPLOAD_LOOKBACK_MIN` (30 minutes by default). Symlinks are always reported.
@@ -518,6 +544,7 @@ CHECK_CVE=1
 CVE_BACKEND=auto
 CVE_TIMEOUT=300
 CVE_MAX_LINES=500
+# CVE_KEV_FILE=/etc/security-check/known_exploited_vulnerabilities.json
 ```
 
 | Distribution | Automatic backend | Coverage |
@@ -532,11 +559,42 @@ On Debian, install `debsecan` separately if needed.
 sudo apt install debsecan
 ```
 
-The Debian backend uses the release codename in `/etc/os-release`. Ubuntu
-requires the Ubuntu Pro Client (`pro`). Distribution-aware tools account for
-vendor-specific package versions and backported fixes. Ubuntu's backend
-provides package security status, which may omit individual CVE identifiers.
-The optional tools may need current external security metadata.
+On Debian, full scans group `debsecan --format detail` results by identifier
+and source package. Each group lists installed binaries, versions, APT
+candidates, urgency, suite fix availability and known branch fixes.
+The scanner matches exact version rows in `apt-cache policy` against APT
+release metadata. This estimates origin from local indexes. Ambiguous or
+missing origins remain unknown. Keep APT indexes current separately.
+
+| Status | Meaning |
+|---|---|
+| `UPDATE` | A Debian suite fix is available and a different Debian candidate matches a listed branch fix for an affected binary. Review all binaries in the group. |
+| `VULNERABLE` | Debian reports exposure and the scanner could not confirm a matching update. |
+| `UNVERIFIED` | Vendor, origin or fix evidence is insufficient. Check vendor advisories and local package history. |
+| `FIXED` | A previous finding disappeared and remaining affected binaries match explicit Debian branch fixes from the previous report. |
+
+A higher version alone never confirms a fix. Sury PHP, MariaDB vendor builds
+and other third-party packages need their own advisory review. A coverage
+warning lists detected third-party sources even if Debian reports no CVEs
+for them. This scanner does not fetch third-party advisories.
+
+Optionally supply a local CISA Known Exploited Vulnerabilities JSON catalog
+with a `vulnerabilities` array of `cveID` records. Keep it current separately,
+root-owned and protected against group and other writes. Without a catalog,
+KEV status is unknown. An invalid configured catalog produces an error.
+
+Full scans compare findings with the last successful Debian inventory in
+`/var/lib/security-check/cve-<suite>.json`, separate from approved baselines.
+The first scan marks entries as new. Later scans count changes, unchanged
+entries and resolutions, identifying package removal separately. Disappearing
+entries without fix evidence remain unverified while the package is installed.
+Known exploited, actionable, high-urgency and changed findings take priority.
+`CVE_MAX_LINES` limits individual CVE warnings. The local `audit.log` retains
+the remaining details and the summary includes all unverified findings.
+
+Ubuntu uses the Ubuntu Pro Client (`pro`) for package security status, which
+may omit individual CVE identifiers. The optional backends may need current
+external security metadata.
 
 See the [Debian debsecan manual](https://manpages.debian.org/bookworm/debsecan/debsecan.1.en.html)
 and the [Ubuntu Pro command reference](https://ubuntu.com/pro-client/docs/en/docs/references/commands/).
@@ -553,6 +611,8 @@ Configure a single recipient in the active configuration.
 MAIL_TO=admin@example.org
 MAIL_ATTACH=0
 MAIL_REPEAT=0
+MAIL_MODE=summary
+MAIL_DAILY=0
 ```
 
 A working local sendmail-compatible mail transfer agent (such as Postfix) is
@@ -561,6 +621,14 @@ alerts are suppressed separately for quick and full scans until their
 warning/error/diff content changes or the scan returns to a clear state.
 Set `MAIL_REPEAT=1` to receive every alerting scan.
 
+| `MAIL_MODE` | Message contents |
+|---|---|
+| `summary` | Scan status, counts and local log path (default) |
+| `findings` | Summary plus errors and grouped warning examples |
+| `full` | Summary plus the current scan report as a text attachment |
+
+Set `MAIL_DAILY=1` to also send the first clean full scan of each UTC day.
+This uses existing scan schedules. Quick scans with no findings stay silent.
 The configurator asks for the recipient and whether to attach the report.
 The local mail transfer agent sets the sender address. If your relay requires
 a specific sender, see [Configure Postfix sender rewriting](INSTALL.md#optional-postfix-sender-rewriting)
@@ -568,7 +636,7 @@ for a `sender_canonical_maps` example.
 
 Email contains the hostname, scan mode, exit status and local report path.
 By default, detailed results stay on the host. Set `MAIL_ATTACH=1` to attach
-the current scan report as a `.txt` file to each alert. Earlier audit log
+the current scan report as a `.txt` file in any mode. Earlier audit log
 entries are excluded. Reports may contain sensitive data, so enable this
 only for a trusted mailbox and mail route.
 

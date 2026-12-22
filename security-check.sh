@@ -9,6 +9,10 @@ use File::Temp;
 use MIME::Base64 qw(encode_base64);
 use POSIX qw(strftime _exit);
 use Sys::Hostname;
+use Socket qw(AF_INET AF_INET6 inet_pton);
+use JSON::PP qw(decode_json encode_json);
+use IO::Uncompress::Unzip;
+use IO::Uncompress::Gunzip;
 use Cwd 'abs_path';
 
 umask 0077;
@@ -155,6 +159,9 @@ sub defaults {
         MAIL_TO => '',
         MAIL_REPEAT => 0,
         MAIL_ATTACH => 0,
+        MAIL_MODE => 'summary',
+        MAIL_DAILY => 0,
+        CVE_KEV_FILE => '',
         CHECK_DPKG => 1,
         CHECK_UPDATES => 1,
         APT_MAX_INDEX_AGE_HOURS => 48,
@@ -214,6 +221,27 @@ sub parse_ini {
     return %values;
 }
 
+my @trusted_ssh;
+sub ssh_network {
+    my ($addr, $bits) = $_[0] =~ m{\A([^/]+)(?:/([0-9]{1,3}))?\z};
+    my $family = defined($addr) && $addr =~ /:/ ? AF_INET6 : AF_INET;
+    my $packed = defined($addr) && inet_pton($family, $addr);
+    fail('Invalid ALLOWED_SSH_IPS address or prefix') unless defined $addr && defined $packed;
+    $bits //= 8 * length $packed;
+    fail('Invalid ALLOWED_SSH_IPS prefix') if $bits > 8 * length $packed;
+    return [$family, $bits, substr(unpack('B*', $packed), 0, $bits)];
+}
+
+sub trusted_login {
+    my ($ip) = @_;
+    for my $net (@trusted_ssh) {
+        my ($family, $bits, $prefix) = @$net;
+        my $packed = inet_pton($family, $ip);
+        return 1 if defined $packed && substr(unpack('B*', $packed), 0, $bits) eq $prefix;
+    }
+    return 0;
+}
+
 sub load_config {
     my ($file) = @_;
     fail('Expected a regular configuration file') unless -f $file && !-l $file;
@@ -225,9 +253,12 @@ sub load_config {
             APT_MAX_INDEX_AGE_HOURS UPDATE_MAX_LINES CVE_TIMEOUT CVE_MAX_LINES)) {
         fail("Invalid numeric setting: $_") unless $cfg{$_} =~ /\A[1-9][0-9]{0,8}\z/;
     }
-    for (qw(MAIL_REPEAT MAIL_ATTACH CHECK_DPKG CHECK_UPDATES CHECK_CVE CHECK_TEMP CHECK_OUTBOUND APACHE_AUTO_LOGS UPLOAD_QUICK)) {
+    for (qw(MAIL_REPEAT MAIL_DAILY MAIL_ATTACH CHECK_DPKG CHECK_UPDATES CHECK_CVE CHECK_TEMP CHECK_OUTBOUND APACHE_AUTO_LOGS UPLOAD_QUICK)) {
         fail("Invalid switch: $_") unless $cfg{$_} =~ /\A[01]\z/;
     }
+    fail('Invalid MAIL_MODE') unless $cfg{MAIL_MODE} =~ /\A(summary|findings|full)\z/;
+    fail('Invalid CVE_KEV_FILE') if length($cfg{CVE_KEV_FILE}) && $cfg{CVE_KEV_FILE} !~ m{\A/.};
+    @trusted_ssh = map { ssh_network($_) } list('ALLOWED_SSH_IPS');
     fail('Invalid OUTBOUND_MODE') unless $cfg{OUTBOUND_MODE} =~ /\A(all|likely-outbound)\z/;
     fail('Invalid CVE_BACKEND') unless $cfg{CVE_BACKEND} =~ /\A(auto|debsecan|ubuntu-pro)\z/;
     for (list(qw(QUICK_PATHS FULL_PATHS APP_PATHS WEB_ROOTS APACHE_LOGS GITEA_LOGS QUICK_APP_PATHS
@@ -448,13 +479,17 @@ sub ssh_logs {
     note("SSH failure-related messages in last $cfg{SSH_LOOKBACK_MIN} minutes: $count");
     finding("SSH failure-message threshold reached: $count") if $count >= $cfg{SSH_FAIL_THRESHOLD};
     seek $fh, 0, 0 or fail('Cannot rewind journal');
+    my %logins;
     while (<$fh>) {
-        next unless /Accepted\s+\S+\s+for\s+(\S+)\s+from\s+(\S+)/;
-        my ($user, $ip) = ($1, $2);
-        my $msg = 'SSH accepted login: user=' . quoted($user) . ' ip=' . quoted($ip);
-        if ($user eq 'root' || (list('ALLOWED_SSH_IPS') && !allowed('ALLOWED_SSH_IPS', $ip))) {
-            finding($msg);
-        } else { note($msg) }
+        next unless /^Accepted\s+\S+\s+for\s+(\S+)\s+from\s+(\S+)/;
+        ++$logins{$2}{$1};
+    }
+    for my $ip (sort keys %logins) {
+        for my $user (sort keys %{$logins{$ip}}) {
+            my $msg = 'SSH accepted login: user=' . quoted($user) . ' ip=' . quoted($ip)
+                    . " count=$logins{$ip}{$user}";
+            trusted_login($ip) ? note($msg) : finding($msg);
+        }
     }
 }
 
@@ -522,16 +557,28 @@ sub apache_logs {
             next;
         }
         my $fh = input("$work/tail");
-        my ($matches, $success, $failed) = (0, 0, 0);
+        my $failed = 0;
+        my %samples;
         while (<$fh>) {
-            ++$matches if /$probe/;
-            next unless /^[^"]*\[[^\]]+\]\s*"([A-Z]+\s[^"]*)"\s*([25])\d\d(?:\s|$)/;
+            next unless /^[^"]*\[[^\]]+\]\s*"((?:[^"\\]|\\.)*)"\s+(\d{3})(?:\s|$)/;
             my ($request, $status) = ($1, $2);
-            ++$failed if $status == 5;
-            ++$success if $status == 2 && $request =~ /$probe/;
+            ++$failed if $status =~ /^5/;
+            next unless $request =~ /^([A-Z]+)\s+(\S+)/;
+            my ($method, $target) = ($1, $2);
+            next unless $target =~ /($probe)/;
+            my $pattern = $1;
+            my $group = $status =~ /^2/ ? 'success' : 'probe';
+            my $entry = $samples{$group} //= { count => 0, examples => {} };
+            ++$entry->{count};
+            # Retain only the matched route fragment, never credentials or query values.
+            $entry->{examples}{"$method $pattern ($status)"} = 1 if keys %{$entry->{examples}} < 3;
         }
-        finding("Apache: $matches probe-pattern lines in $label") if $matches;
-        finding("Apache: $success suspicious request(s) with 2xx status (not proof of exploitation): $label") if $success;
+        for my $group (qw(success probe)) {
+            my $entry = $samples{$group} or next;
+            my $kind = $group eq 'success' ? 'suspicious request(s) with 2xx status (not proof of exploitation)'
+                                           : 'probe-pattern requests without 2xx';
+            finding("Apache: $entry->{count} $kind in $label examples=" . join(', ', sort keys %{$entry->{examples}}));
+        }
         finding("Apache: $failed HTTP 5xx responses in log tail: $label") if $failed >= $cfg{APACHE_5XX_THRESHOLD};
         $scanned{$path} = 1;
         note("Apache log checked: $label");
@@ -616,11 +663,108 @@ sub webshells {
     note('No PHP web roots configured') unless list('WEB_ROOTS');
 }
 
+sub upload_name {
+    my ($name, $label) = @_;
+    if ($name =~ /\.(php(?:[0-9.].*)?|phtml|phar|pht|cgi|pl|py|sh|jsp|aspx?|shtml|fcgi)\z/is) {
+        finding("Script-like filename in upload tree: $label");
+    } elsif ($name =~ m{(?:^|[/\\])(?:\.htaccess|\.user\.ini|php\.ini|web\.config)\z}i) {
+        finding("Server/runtime control file in upload tree: $label");
+    }
+}
+
+sub upload_kind {
+    my ($data) = @_;
+    return 'ZIP' if $data =~ /\APK(?:\x03\x04|\x05\x06)/;
+    return 'gzip' if $data =~ /\A\x1f\x8b/;
+    return 'unsupported archive' if $data =~ /\A(?:Rar!\x1a\x07|7z\xbc\xaf\x27\x1c|BZh[1-9]|\xfd7zXZ\0|.{257}ustar)/s;
+    return 'PDF' if $data =~ /\A%PDF-/;
+    return 'image' if $data =~ /\A(?:GIF8[79]a|\x89PNG\r\n\x1a\n|\xff\xd8\xff|RIFF....WEBP|II\x2a\0|MM\0\x2a|BM)/s;
+    return 'executable' if $data =~ /\A(?:\x7fELF|MZ|\xca\xfe\xba\xbe|#![ \t]*\/)/;
+    return 'binary' if $data =~ /[\0-\x08\x0e-\x1f]/;
+    return 'text';
+}
+
+sub inspect_content {
+    my ($data, $label, $budget, $depth) = @_;
+    my $kind = upload_kind($data);
+    if ($kind eq 'ZIP' || $kind eq 'gzip') {
+        die "depth limit\n" if $depth >= 2;
+        if ($data =~ /\APK\x05\x06/) {
+            die "invalid empty ZIP\n" unless $data =~ /\APK\x05\x06\0{18}\z/;
+            return 'ZIP';
+        }
+        my $class = $kind eq 'ZIP' ? 'IO::Uncompress::Unzip' : 'IO::Uncompress::Gunzip';
+        my $zip = $class->new(\$data, Transparent => 0, Strict => 1) or die "invalid archive\n";
+        while (1) {
+            die "entry limit\n" if --$budget->{entries} < 0;
+            my $name = $zip->getHeaderInfo->{Name} // '';
+            die "invalid name\n" if length($name) > 1024 || $name =~ /\0/;
+            my $member = $label . '!' . quoted($name);
+            upload_name($name, $member);
+            finding("Unsafe archive path: $member") if $name =~ m{(?:\A[/\\]|(?:\A|[/\\])\.\.(?:[/\\]|\z))};
+            my $body = '';
+            while (1) {
+                my $n = $zip->read(my $chunk, 16384);
+                die "read failure\n" unless defined $n && $n >= 0;
+                last unless $n;
+                die "size limit\n" if ($budget->{bytes} -= $n) < 0;
+                $body .= $chunk;
+            }
+            $kind = 'OOXML' if $name =~ m{^(?:word|xl|ppt)/};
+            $kind = 'ODF' if $name eq 'mimetype' && $body =~ /^application\/vnd\.oasis\.opendocument\./;
+            finding("Office macro project: $member") if $name =~ m{(?:^|/)vbaProject\.bin$}i;
+            inspect_content($body, $member, $budget, $depth + 1);
+            my $next = $zip->nextStream();
+            die "stream failure\n" unless defined $next && $next >= 0;
+            last unless $next;
+        }
+    } elsif ($kind eq 'unsupported archive') {
+        finding("Archive inspection incomplete (unsupported format): $label");
+    } elsif ($kind eq 'executable') {
+        finding("Executable content in upload: $label");
+    } elsif ($kind eq 'text') {
+        finding("PHP opening tag in upload content (any extension): $label") if $data =~ /<\?(?:php(?:\s|\z)|=)/i;
+    } elsif ($data =~ /<\?(?:php\s+|=)[\t\r\n -~]{1,2048}?(?:\?>|;)/i
+             || $data =~ /(?:%%EOF|IEND....|\xff\xd9)\s*(?:PK\x03\x04|MZ|\x7fELF|<\?php)/s) {
+        finding("Suspicious $kind polyglot in upload: $label");
+    }
+    return $kind;
+}
+
+sub inspect_upload {
+    my ($path) = @_;
+    my $label = quoted($path);
+    sysopen my $fh, $path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK or return error("Cannot open upload: $label");
+    return error("Upload changed type: $label") unless -f $fh;
+    my $data;
+    defined read($fh, $data, $cfg{UPLOAD_SAMPLE_BYTES}) or return error("Cannot read upload: $label");
+    my $kind = upload_kind($data);
+    if ($kind eq 'ZIP' || $kind eq 'gzip') {
+        my $max = 8 * 1024 * 1024;
+        return finding("Archive inspection incomplete (input size limit): $label") if -s $fh > $max;
+        seek($fh, 0, 0) && defined read($fh, $data, $max + 1) or return error("Cannot read archive: $label");
+        return finding("Archive inspection incomplete (input size limit): $label") if length($data) > $max;
+        local $SIG{ALRM} = sub { die "time limit\n" };
+        my $result = eval {
+            alarm 3;
+            inspect_content($data, $label, { entries => 256, bytes => 16 * 1024 * 1024 }, 0);
+        };
+        alarm 0;
+        unless ($result) {
+            my $reason = $@ =~ /^(\w+ limit)\n\z/ ? $1 : 'invalid, encrypted or unsupported';
+            return finding("Archive inspection incomplete ($reason): $label");
+        }
+        return $result;
+    }
+    return inspect_content($data, $label, undef, 0);
+}
+
 sub upload_scan {
     my ($type) = @_;
     return if $type eq 'quick' && !$cfg{UPLOAD_QUICK};
     for my $root (list('UPLOAD_ROOTS')) {
         unless (-d $root && !-l $root) { error('Upload root unavailable or symlink: ' . quoted($root)); next }
+        my %formats;
         my $cutoff = time - 60 * $cfg{UPLOAD_LOOKBACK_MIN};
         traverse($root, 'upload scan', sub {
             my ($p) = @_;
@@ -628,17 +772,12 @@ sub upload_scan {
             return finding('Symlink in upload tree: ' . quoted($p)) if S_ISLNK($s[2]);
             return unless S_ISREG($s[2]);
             return if $type eq 'quick' && $s[9] < $cutoff && $s[10] < $cutoff;
-            if ($p =~ /\.(php(?:[0-9.].*)?|phtml|phar|pht|cgi|pl|py|sh|jsp|aspx?|shtml|fcgi)\z/is) {
-                finding('Script-like filename in upload tree: ' . quoted($p));
-            } elsif ($p =~ m{/(\.htaccess|\.user\.ini|php\.ini|web\.config)\z}i) {
-                finding('Server/runtime control file in upload tree: ' . quoted($p));
-            }
+            upload_name($p, quoted($p));
             finding('Executable permission in upload tree: ' . quoted($p)) if $s[2] & 0111;
-            return error('Cannot inspect upload prefix: ' . quoted($p))
-                if run("$work/prefix", 'timeout', $cfg{SCAN_TIMEOUT}, 'head', '-c', $cfg{UPLOAD_SAMPLE_BYTES}, '--', $p);
-            finding('PHP opening tag in upload content (any extension): ' . quoted($p))
-                if contents("$work/prefix") =~ /<\?(php(\s|$)|=)/im;
+            my $kind = inspect_upload($p);
+            ++$formats{$kind} if defined $kind;
         }, exclusions('UPLOAD_EXCLUDE_PATHS'));
+        note("Upload formats: " . join(" ", map { "$_=$formats{$_}" } sort keys %formats)) if %formats;
         note("Upload tree checked ($type): " . quoted($root));
     }
     note('No upload roots configured') unless list('UPLOAD_ROOTS');
@@ -732,6 +871,211 @@ sub package_update_check {
     } else { note('No /var/run/reboot-required marker present') }
 }
 
+# Match APT version rows to release metadata. A candidate's repository
+# cannot establish the provenance of an older installed build.
+sub package_origins {
+    my ($suite) = @_;
+    my @timeout = ('timeout', $cfg{CVE_TIMEOUT});
+    my $installed = capture(@timeout, 'dpkg-query', '-W',
+        '-f=${db:Status-Status} ${binary:Package} ${source:Package} ${Version} ${source:Version}\n');
+    fail('Cannot read installed package inventory') unless defined $installed;
+    my (%packages, @names);
+    for (split /\n/, $installed) {
+        next unless /^installed /;
+        my (undef, $binary, $source, $version, $srcver) = split;
+        fail('Invalid installed package record') unless defined $srcver && $binary =~ /^[a-z0-9][a-z0-9.+:-]*$/;
+        push @names, $binary;
+        $binary =~ s/:.*//;
+        $packages{$source}{$binary}{$version} = $srcver;
+    }
+    fail('Empty installed package inventory') unless @names;
+    my @apt = (@timeout, qw(apt-cache -o Dir::Cache::pkgcache= -o Dir::Cache::srcpkgcache= policy));
+    my $files = capture(@apt);
+    fail('Cannot read APT release metadata') unless defined $files;
+    my (%repo, %policy, $index);
+    for (split /\n/, $files) {
+        if (/^\s*-?\d+ (.+ Packages)$/) { $index = $1 }
+        elsif (defined $index && /^\s+release (.+)/) {
+            my $release = $1;
+            $repo{$index} = $release =~ /(?:^|,)o=Debian(?:,|$)/ &&
+                            $release =~ /(?:^|,)n=\Q$suite\E(?:-security|-updates)?(?:,|$)/ ? 'Debian'
+                          : "$index $release" =~ /sury/i ? 'Sury'
+                          : "$index $release" =~ /mariadb/i ? 'MariaDB' : 'third-party';
+            undef $index;
+        }
+    }
+    while (@names) {
+        my $data = capture(@apt, splice(@names, 0, 1000));
+        fail('Cannot read APT package policy') unless defined $data;
+        my ($name, $version);
+        for (split /\n/, $data) {
+            if (/^([a-z0-9.+-]+)(?::[\w-]+)?:$/) { $name = $1; undef $version }
+            next unless defined $name;
+            if (/^\s+Candidate: (\S+)/) { $policy{$name}{candidates}{$1} = 1 }
+            elsif (/^\s+(?:\*\*\* )?(\S+) -?\d+(?: \(.*\))?$/) { $version = $1 }
+            elsif (defined $version && /^\s+-?\d+ (.+ Packages)$/) {
+                $policy{$name}{origins}{$version}{$repo{$1} // 'unknown'} = 1;
+            }
+        }
+    }
+    return (\%packages, \%policy);
+}
+
+sub origin {
+    my ($policy, $version) = @_;
+    return 'Sury' if $version =~ /sury|\+0~\d+\.\d+\+debian\d+~\d+\.gbp/i;
+    return 'MariaDB' if $version =~ /(?:maria~|mariadb[.+~-])/i;
+    my @origins = keys %{$policy->{origins}{$version} // {}};
+    return @origins == 1 ? $origins[0] : 'unknown';
+}
+
+sub kev_ids {
+    my $path = $cfg{CVE_KEV_FILE};
+    return unless length $path;
+    my $data = eval { trusted($path) && (-s $path) < 32 * 1024 * 1024 && decode_json(contents($path)) };
+    unless (ref $data eq 'HASH' && ref $data->{vulnerabilities} eq 'ARRAY') {
+        error('Cannot read trusted CISA KEV catalog');
+        return;
+    }
+    my %ids;
+    for (@{$data->{vulnerabilities}}) {
+        unless (ref eq 'HASH' && ($_->{cveID} // '') =~ /^CVE-\d{4}-\d+$/) {
+            error('Invalid CISA KEV record');
+            return;
+        }
+        $ids{$_->{cveID}} = 1;
+    }
+    return \%ids;
+}
+
+sub debsecan_entries {
+    my ($data) = @_;
+    my %groups;
+    for my $record (split /(?=^(?:CVE|TEMP)-)/m, $data) {
+        next unless $record =~ /\S/;
+        my ($id, $flags) = $record =~ /\A((?:CVE|TEMP)-[\w-]+)(?: \(([^\n]*)\))?\n/;
+        my ($name, $installed, $source, $srcver) =
+            $record =~ /^  installed: ([\w.+-]+) (\S+)\n +\(built from ([\w.+-]+) (\S+)\)$/m;
+        fail('Unrecognized debsecan detail output; previous CVE history retained') unless $id && $srcver;
+        my $g = $groups{"$id $source"} //= { id => $id, source => $source };
+        my ($urgency) = ($flags // '') =~ /([\w-]+) urgency/;
+        my %severity = (unknown => 0, low => 1, medium => 2, high => 3);
+        $g->{urgency} //= 'unknown';
+        $g->{urgency} = $urgency if $urgency && ($severity{$urgency} // 0) > $severity{$g->{urgency}};
+        my $item = $g->{packages}{$name}{$installed} //= { source_version => $srcver, fixes => {} };
+        $item->{available} = 1 if $record =~ /^  fix is available for the selected suite/m;
+        while ($record =~ /^  fixed on branch:\s+([\w.+-]+) (\S+) \((source|binary) package\)/mg) {
+            $item->{fixes}{$2} = $3 if $1 eq ($3 eq 'source' ? $source : $name);
+        }
+    }
+    return \%groups;
+}
+
+sub classify_cve {
+    my ($g, $packages, $policy, $kev, $missing) = @_;
+    my ($unknown, $update, @details);
+    my $source = $g->{source};
+    for my $name (sort keys %{$g->{packages}}) {
+        my $p = $policy->{$name} // {};
+        my @candidates = keys %{$p->{candidates} // {}};
+        my $candidate = @candidates == 1 ? $candidates[0] : 'unknown';
+        my $target = origin($p, $candidate);
+        my $versions = $g->{packages}{$name};
+        my $current = $packages->{$source}{$name} // {};
+        for my $version (sort keys %$versions) {
+            my $item = $versions->{$version};
+            my $fixes = $item->{fixes};
+            my $fix = join(',', sort keys %$fixes) || 'unknown';
+            my $from = origin($p, $version);
+            if ($missing) {
+                for my $v (sort keys %$current) {
+                    my $actual = origin($p, $v);
+                    $unknown = 1 unless $actual eq 'Debian' &&
+                        (($fixes->{$v} // '') eq 'binary' || ($fixes->{$current->{$v}} // '') eq 'source');
+                    push @details, "$name installed=$v origin=$actual candidate=$candidate candidate-origin=$target previous=$version branch-fixes=$fix";
+                }
+                next;
+            }
+            $unknown = 1 if $from ne 'Debian' || ($current->{$version} // '') ne $item->{source_version};
+            $update = 1 if $item->{available} && $target eq 'Debian' && $candidate ne $version
+                && exists $fixes->{$candidate};
+            my $available = $item->{available} ? 'yes' : 'unknown';
+            push @details, "$name installed=$version origin=$from candidate=$candidate candidate-origin=$target suite-fix=$available branch-fixes=$fix";
+        }
+    }
+    return 'REMOVED' if $missing && !@details;
+    my $status = $unknown ? 'UNVERIFIED' : $missing ? 'FIXED' : $update ? 'UPDATE' : 'VULNERABLE';
+    my $known = !$kev ? 'unknown' : $kev->{$g->{id}} ? 'yes' : 'no';
+    $g->{line} = "$status $g->{id} source=$source urgency=$g->{urgency} KEV=$known " . join('; ', @details);
+    $g->{line} .= ' absent-from-feed' if $missing && $unknown;
+    return $status;
+}
+
+sub debian_report {
+    my ($suite) = @_;
+    my $groups = debsecan_entries(contents("$work/cve"));
+    my ($packages, $policy) = package_origins($suite);
+    my $kev = kev_ids();
+    my $file = "$STATE/cve-$suite.json";
+    my $old = -e $file ? decode_json(contents($file)) : {};
+    my (%counts, %changes, @rows, %vendors, %unmapped);
+    for my $source (keys %$packages) {
+        for my $name (keys %{$packages->{$source}}) {
+            for my $version (keys %{$packages->{$source}{$name}}) {
+                my $vendor = origin($policy->{$name}, $version);
+                next if $vendor eq 'Debian';
+                if ($vendor eq 'unknown') { $unmapped{$source} = 1; next }
+                $vendors{"$vendor/$source"} = 1;
+                my @targets = sort keys %{$policy->{$name}{candidates} // {}};
+                note("CVE detail: vendor=$vendor source=$source $name installed=$version candidate=" .
+                     (join(',', @targets) || 'unknown'));
+            }
+        }
+    }
+    note("APT origin unknown for " . scalar(keys %unmapped) . " installed source(s)") if %unmapped;
+    if (%vendors) {
+        finding('UNVERIFIED vendor coverage; check vendor advisories for ' . scalar(keys %vendors) .
+                ' source(s): ' . join(', ', sort keys %vendors));
+    }
+    my %all = (%$old, %$groups);
+    for my $key (sort keys %all) {
+        my $g = $all{$key};
+        my $previous = $old->{$key} && $old->{$key}{line};
+        my $status = classify_cve($g, $packages, $policy, $kev, !exists $groups->{$key});
+        if ($status eq 'REMOVED' || $status eq 'FIXED') {
+            ++$changes{resolved};
+            note("CVE resolved: " . ($status eq 'REMOVED' ? "$key package removed" : $g->{line}));
+            next;
+        }
+        $groups->{$key} = $g;
+        my $change = !$old->{$key} ? 'new' : $g->{line} ne $previous ? 'changed' : 'unchanged';
+        ++$changes{$change};
+        ++$counts{$status};
+        my $priority = $status eq 'UPDATE' ? 1 : $g->{urgency} eq 'high' ? 2 :
+                       $change ne 'unchanged' ? 3 : 4;
+        $priority -= 5 if $g->{line} =~ /KEV=yes/;
+        push @rows, [$priority, $change, $g->{line}];
+    }
+    my $summary = join(' ', (map { "$_=" . ($counts{$_} // 0) } qw(UPDATE VULNERABLE UNVERIFIED)),
+                            (map { "$_=" . ($changes{$_} // 0) } qw(new changed resolved unchanged)));
+    @rows ? finding("Debian CVEs: $summary") : note("Debian CVEs: $summary");
+    my $shown = 0;
+    for my $row (sort { $a->[0] <=> $b->[0] || $a->[2] cmp $b->[2] } @rows) {
+        my ($rank, $change, $line) = @$row;
+        if ($shown < $cfg{CVE_MAX_LINES} && $rank < 4) {
+            finding("$line [$change]");
+            ++$shown;
+        } else { note("CVE detail: $line [$change]") }
+    }
+    note('Additional CVE details in local report: ' . (@rows - $shown)) if @rows > $shown;
+    # Hash every active row, independent of display limits and transition labels.
+    my $digest = Digest::SHA->new(256);
+    $digest->add($groups->{$_}{line}, "\n") for sort keys %$groups;
+    note('CVE snapshot ' . $digest->hexdigest);
+    write_file("$work/cve.json", encode_json($groups));
+    rename "$work/cve.json", $file or fail('Cannot save CVE history');
+}
+
 sub vulnerability_check {
     return unless $cfg{CHECK_CVE};
     my $backend = $cfg{CVE_BACKEND};
@@ -745,8 +1089,8 @@ sub vulnerability_check {
             quoted($id) . '; do not assume Debian/Ubuntu package status applies');
     }
     my $debian = $backend eq 'debsecan';
-    return error('Cannot determine Debian VERSION_CODENAME for debsecan') if $debian && !$suite;
-    my @cmd = $debian ? ('debsecan', '--suite', $suite, '--format', 'summary') : qw(pro security-status --format text);
+    return error('Cannot determine Debian VERSION_CODENAME for debsecan') if $debian && (!$suite || $suite !~ /\A[a-z0-9-]+\z/);
+    my @cmd = $debian ? ('debsecan', '--suite', $suite, '--format', 'detail') : qw(pro security-status --format text);
     my $limit = $cfg{CVE_MAX_LINES};
     my $rc = run("$work/cve", 'timeout', $cfg{CVE_TIMEOUT}, @cmd);
     if ($rc) {
@@ -754,19 +1098,11 @@ sub vulnerability_check {
         show_lines("$work/cve.err", $limit);
         return;
     }
-    my $fh = input("$work/cve");
-    my ($count, $updates) = (0, 0);
-    while (<$fh>) {
-        ++$count if /CVE-[0-9]{4}-[0-9]+/;
-        ++$updates if /(^|[^0-9])[1-9][0-9]*.*security updates?/i;
-    }
     if ($debian) {
-        if ($count) {
-            finding("debsecan reports $count installed-package vulnerability entries; review urgency and fix availability");
-            show_lines("$work/cve", $limit);
-            note("CVE report truncated at CVE_MAX_LINES=$limit") if $count > $limit;
-        } else { note("debsecan reports no known installed-package vulnerabilities for suite $suite") }
+        debian_report($suite);
     } else {
+        my $fh = input("$work/cve");
+        my $updates = grep { /(^|[^0-9])[1-9][0-9]*.*security updates?/i } <$fh>;
         if ($updates) { finding('Ubuntu security status reports security updates requiring review') }
         else { note('Ubuntu security status returned no non-zero security-update count') }
         show_lines("$work/cve", $limit);
@@ -815,23 +1151,55 @@ sub notify_mail {
     my ($status, $type, $report) = @_;
     return unless length $cfg{MAIL_TO};
     my $file = "$STATE/last-alert-$type";
-    return write_file($file, "clear\n") unless $status;
+    my $day = utc('%Y-%m-%d');
+    my $daily = "$STATE/last-clean-full";
+    if (!$status) {
+        write_file($file, "clear\n");
+        return unless $cfg{MAIL_DAILY} && $type eq 'full';
+        return if -f $daily && contents($daily) eq $day;
+    }
     my $sha = Digest::SHA->new(256);
     my $fh = input($report);
-    while (<$fh>) { $sha->add($_) if /^(?:(?:WARN|ERROR|SUMMARY) |[+-][^+-])/ }
+    my ($summary, %group, @order, $omitted, $cve);
+    while (<$fh>) {
+        if (/^INFO  CVE snapshot ([a-f0-9]{64})$/) { $sha->add($1); $cve = 1; next }
+        next unless /^(?:(?:WARN|ERROR|SUMMARY) |[+-][^+-])/;
+        # The snapshot covers CVE findings, including those summarized on later scans.
+        unless (/^WARN  (?:Debian CVEs:|(?:UPDATE|UNVERIFIED|VULNERABLE) (?:CVE|TEMP)-)/ || ($cve && /^SUMMARY /)) {
+            $sha->add($_);
+        }
+        if (/^SUMMARY /) { $summary = $_; next }
+        next unless $cfg{MAIL_MODE} eq 'findings' && /^(?:WARN|ERROR) /;
+        my ($key) = /^([^:\n]+)/;
+        $key = $_ if /^WARN  (?:Apache:|SSH accepted login:|(?:UPDATE|UNVERIFIED|VULNERABLE) (?:CVE|TEMP)-)/;
+        if (!exists $group{$key}) {
+            if (@order >= 100 && !/^ERROR /) { ++$omitted; next }
+            push @order, $key;
+            $group{$key} = [substr($_, 0, 1000), 0];
+        }
+        ++$group{$key}[1];
+    }
     my $digest = $sha->hexdigest . "  -\n";
-    return if !$cfg{MAIL_REPEAT} && -f $file && contents($file) eq $digest;
+    return if $status && !$cfg{MAIL_REPEAT} && -f $file && contents($file) eq $digest;
+    my $attach = $cfg{MAIL_ATTACH} || $cfg{MAIL_MODE} eq 'full';
+    my $body = $summary // "Scan incomplete\n";
+    for my $key ((grep { /^ERROR/ } @order), (grep { !/^ERROR/ } @order)) {
+        my ($example, $count) = @{$group{$key}};
+        chomp $example;
+        $body .= $example . ($count > 1 ? " ($count occurrences)" : '') . "\n";
+    }
+    $body .= "$omitted additional findings in local report\n" if $omitted;
     local $SIG{PIPE} = 'IGNORE';
     my $name = hostname();
     $name =~ s/[\r\n]//g;
     my $mail = open_mail();
     print $mail "To: $cfg{MAIL_TO}\nSubject: security-check $name $type status=$status\n";
     my $boundary = "security-check-$$";
-    if ($cfg{MAIL_ATTACH}) {
+    if ($attach) {
         print $mail "MIME-Version: 1.0\nContent-Type: multipart/mixed; boundary=\"$boundary\"\n\n--$boundary\n";
     }
-    print $mail "Content-Type: text/plain; charset=UTF-8\n\nReview root-only report on host $name: $LOG/audit.log\n";
-    if ($cfg{MAIL_ATTACH}) {
+    print $mail "Content-Type: text/plain; charset=UTF-8\n\n${body}Review root-only report on host $name: $LOG/audit.log\n";
+    if ($attach) {
         print $mail "\n--$boundary\nContent-Type: text/plain; charset=UTF-8\n",
             "Content-Disposition: attachment; filename=\"security-check-$type.txt\"\n",
             "Content-Transfer-Encoding: base64\n\n";
@@ -846,7 +1214,7 @@ sub notify_mail {
         print $mail "--$boundary--\n";
     }
     close $mail or fail('Mail notification failed');
-    write_file($file, $digest);
+    $status ? write_file($file, $digest) : write_file($daily, $day);
 }
 
 sub report {
@@ -865,7 +1233,7 @@ sub report {
     my $fh = input($path);
     open my $log, '>>', "$LOG/audit.log" or fail('Cannot append audit.log');
     while (<$fh>) {
-        print;
+        print unless /^INFO  CVE (?:detail:|snapshot) /;
         print $log $_ or fail('Cannot append audit.log');
     }
     close $log or fail('Cannot append audit.log');

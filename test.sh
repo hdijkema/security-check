@@ -303,6 +303,136 @@ run 0 --status
 has "Approved: $id"
 run 0 --quick
 run 0 --full
+# Exercise the notifier on the same clean report twice without changing baseline scope.
+perl - "$FIXTURE" <<'PERL'
+require './security-check.sh';
+my $dir = shift;
+$STATE = "$dir/state";
+my @mail;
+*open_mail = sub { push @mail, ''; open my $fh, '>', \$mail[-1] or die; return $fh };
+for my $mode (qw(summary findings full)) {
+    write_file("$dir/mail-config", "[security-check]\nMAIL_TO=test\@example.org\nMAIL_MODE=$mode\nMAIL_DAILY=1\n");
+    load_config("$dir/mail-config");
+    write_file("$dir/mail-report", "WARN  repeated: one\nWARN  repeated: two\nINFO  private\nSUMMARY warnings=2 errors=0\n");
+    notify_mail(1, 'full', "$dir/mail-report");
+    notify_mail(1, 'full', "$dir/mail-report");
+    die unless @mail == 1 && $mail[0] =~ /SUMMARY/;
+    die if ($mail[0] =~ /2 occurrences/ ? 1 : 0) != ($mode eq 'findings');
+    die if ($mail[0] =~ /attachment/ ? 1 : 0) != ($mode eq 'full');
+    write_file("$dir/mail-report", "SUMMARY warnings=0 errors=0\n");
+    notify_mail(0, 'full', "$dir/mail-report") for 1..2;
+    die unless @mail == ($mode eq 'summary' ? 2 : 1);
+    @mail = ();
+}
+PERL
+cp "$CONFIG" "$FIXTURE/base.ini"
+sed -i 's/^SSH_UNITS=$/SSH_UNITS=ssh.service/' "$CONFIG"
+printf 'ALLOWED_SSH_IPS=192.0.2.128/25\nALLOWED_SSH_IPS=2001:db8:0:1::/64\n' >> "$CONFIG"
+cat > "$FIXTURE/bin/journalctl" <<'MOCK'
+#!/bin/bash
+echo 'Accepted publickey for root from 192.0.2.129 port 22 ssh2'
+echo 'Accepted publickey for user from 2001:db8:0:1::2 port 22 ssh2'
+echo 'Accepted publickey for user from 192.0.2.127 port 22 ssh2'
+echo 'Accepted publickey for user from 192.0.2.127 port 23 ssh2'
+MOCK
+chmod 700 "$FIXTURE/bin/journalctl"
+run 1 --quick
+has 'INFO  SSH accepted login: user=root ip=192.0.2.129 count=1'
+has 'INFO  SSH accepted login: user=user ip=2001:db8:0:1::2 count=1'
+has 'WARN  SSH accepted login: user=user ip=192.0.2.127 count=2'
+echo 'ALLOWED_SSH_IPS=::1/129' >> "$CONFIG"
+run 2 --quick
+has 'Invalid ALLOWED_SSH_IPS'
+cp "$FIXTURE/base.ini" "$CONFIG"
+
+# Synthetic Debian metadata, no network or access to the host package inventory.
+sed -i 's/CHECK_CVE=0/CHECK_CVE=1/' "$CONFIG"
+printf 'CVE_BACKEND=debsecan\nCVE_KEV_FILE=%s/kev\nCVE_MAX_LINES=1\n' "$FIXTURE" >> "$CONFIG"
+echo '{"vulnerabilities":[{"cveID":"CVE-2025-1111"}]}' > "$FIXTURE/kev"
+cat > "$FIXTURE/bin/debsecan" <<'MOCK'
+#!/bin/bash
+cat "${0%/*}/../details"
+MOCK
+cat > "$FIXTURE/bin/dpkg-query" <<'MOCK'
+#!/bin/bash
+cat "${0%/*}/../installed"
+MOCK
+cat > "$FIXTURE/bin/apt-cache" <<'MOCK'
+#!/bin/bash
+suite=$(sed -n 's/^VERSION_CODENAME=//p' /etc/os-release)
+if [[ ${!#} == policy ]]; then
+    echo " 500 https://mirror.example $suite/main amd64 Packages"
+    echo "     release o=Debian,n=$suite,l=Debian"
+    echo " 500 https://packages.example $suite/main amd64 Packages"
+    echo "     release o=Other,n=$suite"
+else
+    while read -r status package source version srcver; do
+        repo=mirror
+        [[ $package == external ]] && repo=packages
+        echo "$package:"
+        echo "  Installed: $version"
+        echo "  Candidate: 2"
+        echo " *** $version 500"
+        echo "        500 https://$repo.example $suite/main amd64 Packages"
+        echo "     2 500"
+        echo "        500 https://mirror.example $suite/main amd64 Packages"
+    done < "${0%/*}/../installed"
+fi
+MOCK
+chmod 700 "$FIXTURE/bin/"{debsecan,dpkg-query,apt-cache}
+cat > "$FIXTURE/installed" <<'PKG'
+installed liba shared 1 1
+installed libb shared 1 1
+installed php8.2-cli php8.2 8.2+0~sury.org+1 8.2
+installed mariadb-server mariadb 1:11.4+maria~deb12 11
+installed external other 9 9
+installed libx x 1 1
+PKG
+while read -r status name source version srcver; do
+    echo "CVE-2025-1111 (high urgency)"
+    echo "  installed: $name $version"
+    echo "             (built from $source $srcver)"
+    if [[ $source == shared ]]; then
+        echo '  fixed on branch:   shared 2 (source package)'
+        echo '  fix is available for the selected suite (bookworm)'
+    fi
+done < "$FIXTURE/installed" > "$FIXTURE/details"
+run 1 --full
+has 'UPDATE=1 VULNERABLE=1 UNVERIFIED=3 new=5'
+has 'UPDATE CVE-2025-1111 source=shared urgency=high KEV=yes'
+for vendor in Sury MariaDB third-party; do
+    grep -Fq "origin=$vendor" "$LOG/audit.log"
+done
+if grep -Fq 'INFO  CVE detail:' "$FIXTURE/result"; then exit 1; fi
+has 'Additional CVE details in local report: 4'
+sed -i 's/high urgency/low urgency/g' "$FIXTURE/details"
+run 1 --full
+has 'new=0 changed=5'
+cp "$FIXTURE/details" "$FIXTURE/valid"
+echo 'bad response' > "$FIXTURE/details"
+run 2 --full
+has 'Unrecognized debsecan'
+sed -i 's/shared 1 1/shared 2 2/g' "$FIXTURE/installed"
+tail -n +11 "$FIXTURE/valid" > "$FIXTURE/details"
+run 1 --full
+has 'CVE resolved: FIXED CVE-2025-1111 source=shared'
+has 'resolved=1 unchanged=4'
+: > "$FIXTURE/details"
+run 1 --full
+has 'UNVERIFIED=4'
+has 'absent-from-feed'
+printf 'MAIL_TO=admin@example.org\nMAIL_MODE=findings\n' >> "$CONFIG"
+cp "$FIXTURE/valid" "$FIXTURE/details"
+run 1 --full
+grep -q 'Debian CVEs:' "$FIXTURE/mail"
+echo preserved > "$FIXTURE/mail"
+run 1 --full
+grep -qx preserved "$FIXTURE/mail"
+echo '{}' > "$FIXTURE/kev"
+run 2 --full
+has 'Cannot read trusted CISA KEV catalog'
+mv "$FIXTURE/base.ini" "$CONFIG"
+echo 'PASS: mail modes, daily suppression, SSH CIDR and Debian CVE transitions'
 # 1.1 checks: incoming on known listening port and allowlisted outbound
 # are not flagged in likely-outbound mode; other peers are flagged.
 cat > "$FIXTURE/established" <<'SOCKETS'
@@ -317,11 +447,41 @@ printf '%s\n' 'fake image <?php /* fixture only */ ?>' > "$FIXTURE/web/uploads/p
 printf '%s\n' 'fixture' > "$FIXTURE/web/uploads/strange.php"
 printf '%s\n' 'fixture' > "$FIXTURE/web/uploads/.user.ini"
 ln -s /nonexistent "$FIXTURE/web/uploads/link"
+perl - "$FIXTURE/web/uploads" <<'PERL'
+use IO::Compress::Zip qw(zip);
+use IO::Compress::Gzip qw(gzip);
+my $dir = shift;
+sub save { open my $fh, '>', "$dir/$_[0]" or die; print $fh $_[1] }
+sub packed {
+    my ($name, $body) = @_;
+    zip \$body => \my $out, Name => $name or die;
+    return $out;
+}
+save('espocrm-id', packed('word/document.xml', '<doc/>'));
+save('odf-id', packed('mimetype', 'application/vnd.oasis.opendocument.text'));
+save('image-id', "GIF89a\0\1<?=\x80");
+save('pdf-id', "%PDF-1.6\n\0<?php \x80\0");
+save('exe-id', "\x7fELF\0");
+save('poly-id', "GIF89a\0<?php echo 1; ?>");
+save('nest-id', packed('one', packed('two', '<?php /* fixture */')));
+save('deep-id', packed('one', packed('two', packed('three', 'x'))));
+save('unsupported-id', "7z\xbc\xaf\x27\x1c");
+save('broken-id', "PK\x03\x04bad");
+save('large-id', packed('large', 'x' x (16*1024*1024+1)));
+gzip \"#!/bin/sh\n" => "$dir/gzip-id" or die;
+my $z = IO::Compress::Zip->new("$dir/zip-id", Name => 'readme') or die;
+$z->print('plain');
+$z->newStream(Name => '../hidden.php') or die;
+$z->print('fixture');
+$z->close;
+PERL
 chmod 666 "$FIXTURE/code/app.php"
 cat > "$FIXTURE/apache/access.log" <<'LOGS'
 192.0.2.2 - - [21/Dec/2026:12:00:00 +0000] "GET /.env HTTP/1.1" 200 44 "-" "-"
 192.0.2.2 - - [21/Dec/2026:12:00:01 +0000] "GET /abc HTTP/1.1" 500 44 "-" "-"
 192.0.2.2 - - [21/Dec/2026:12:00:02 +0000] "GET /abc HTTP/1.1" 503 44 "-" "-"
+192.0.2.2 - - [now] "GET /.git/config?token=SECRET HTTP/1.1" 403 0
+192.0.2.2 - - [now] "GET /Xenv HTTP/1.1" 200 0 "-" "/.env"
 LOGS
 cat > "$FIXTURE/vhosts/site.conf" <<VHOST
 CustomLog \${APACHE_LOG_DIR}/access.log combined
@@ -339,6 +499,25 @@ has 'Server/runtime control file in upload tree'
 has 'Symlink in upload tree'
 has 'suspicious request(s) with 2xx status'
 has '2 HTTP 5xx responses'
+has '1 probe-pattern requests without 2xx'
+has 'GET /.git/ (403)'
+has '1 suspicious request(s) with 2xx'
+has 'GET /.env (200)'
+has 'OOXML=1'
+has 'ODF=1'
+has 'PDF=1'
+has 'Suspicious image polyglot'
+has 'Executable content in upload: '
+has 'uploads/exe-id'
+has 'uploads/gzip-id!'
+has 'nest-id!one!two'
+has 'depth limit'
+has 'unsupported format'
+has 'size limit'
+has 'invalid, encrypted or unsupported'
+has 'Unsafe archive path'
+has 'zip-id!../hidden.php'
+if grep -Eq 'SECRET|uploads/(image-id|pdf-id|espocrm-id|odf-id)' "$FIXTURE/result"; then exit 1; fi
 [[ $(grep -c 'Apache log checked: .*access.log' "$FIXTURE/result") == 1 ]]
 run 1 --full
 has 'Immutable code writable by web account or everyone'

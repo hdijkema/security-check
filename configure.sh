@@ -239,10 +239,10 @@ sub wizard {
         ask_list('GITEA_LOGS', 'Specific Gitea log files.', 'path');
         $settings{GITEA_UNITS} = [] unless $discover;
         ask_list('GITEA_UNITS', 'Gitea systemd unit names, for example gitea.service.', 'token');
-        print STDERR "\n=== Accounts and SSH ===\nService accounts are used for permission checks. A non-empty SSH allowlist flags successful logins from other addresses.\n";
+        print STDERR "\n=== Accounts and SSH ===\nService accounts are used for permission checks. All accepted SSH logins outside the allowlist produce warnings.\n";
         $settings{WEB_SERVICE_USERS} = [] unless $discover;
         ask_list('WEB_SERVICE_USERS', 'Web or PHP service account names, for example www-data.', 'token');
-        ask_list('ALLOWED_SSH_IPS', 'Allowed source IP addresses for successful SSH logins. Exact addresses only.', 'token');
+        ask_list('ALLOWED_SSH_IPS', 'Allowed source IP addresses for successful SSH logins. IPv4/IPv6 addresses or CIDR networks.', 'token');
         print STDERR "\n=== Network peers ===\nThis is a point-in-time socket heuristic, not a firewall or complete network-flow monitor.\n";
         $settings{CHECK_OUTBOUND} = yes('Compare established TCP peers with an allowlist?', 0);
         if ($settings{CHECK_OUTBOUND}) {
@@ -352,7 +352,10 @@ UPDATE_MAX_LINES=200
 CHECK_CVE=VALUE
 CVE_BACKEND=auto
 CVE_TIMEOUT=300
+# Maximum prioritized CVE warnings. Other details remain in the local report.
 CVE_MAX_LINES=500
+# Optional root-owned local CISA KEV JSON catalog.
+# CVE_KEV_FILE=/etc/security-check/known_exploited_vulnerabilities.json
 CHECK_TEMP=VALUE
 UPLOAD_QUICK=VALUE
 
@@ -360,6 +363,10 @@ UPLOAD_QUICK=VALUE
 MAIL_TO=VALUE
 MAIL_ATTACH=VALUE
 MAIL_REPEAT=0
+# summary, findings or full (includes the current report as an attachment).
+MAIL_MODE=summary
+# Also send the first clean full scan of each UTC day.
+MAIL_DAILY=0
 
 # Only these account names may legitimately have numeric UID 0.
 ALLOWED_UID0=root
