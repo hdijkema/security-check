@@ -305,7 +305,7 @@ the source and contents of those packages before accepting the group.
 |---|---|
 | `L` | List items and optionally narrow the selection to one extension, file or source package |
 | `D` | Inspect individual findings and, for uploads, file hashes and permissions |
-| `A` | Accept exact matches without an expiry where permitted |
+| `A` | Accept exact matches without expiry in any review group |
 | `T` | Accept the selected risks for 1 to 30 days |
 | `B` / `S` | Return to the group list or skip this group for this session |
 | `Q` | Quit while retaining confirmed decisions |
@@ -322,12 +322,12 @@ after a new full scan. Scheduled scans can run while you read the menu.
   reads the entire flagged file to obtain its hash, including files that
   exceed the archive inspection limit.
 - SSH decisions apply to the exact user, address and trust classification.
-  The number of logins may change. SSH decisions and incomplete archive
-  inspections require a time limit.
+  The number of logins may change. For incomplete archive inspections,
+  accepting the finding acknowledges the remaining uncertainty.
 - CVEs are grouped by priority and origin. Vendor coverage is reviewed
-  separately. Both require a time limit. A different package version,
-  candidate, origin, urgency, patch status or KEV status triggers review
-  again. Acceptance never marks a vulnerability as fixed.
+  separately. A change in the package version, candidate, origin, urgency,
+  patch status or KEV status triggers review again.
+  Acceptance never marks a vulnerability as fixed.
 - Integrity changes, symlinks, scanner errors, Apache activity and other
   non-reviewable warnings retain their existing handling. Use the separate
   [baseline procedure](#creating-a-trusted-baseline) for integrity changes.
@@ -345,9 +345,12 @@ sudo security-check.sh --revoke BATCH_ID
 ```
 
 Replace `BATCH_ID` with the printed ID. To revoke one finding, use its full
-finding ID from the batch details instead. Revoke a decision before renewing
-it early. Decisions and review inventory are stored in the private state
-directory as `accepted.json` and `findings.json`. Acceptance and revocation
+finding ID from the batch details instead. Existing temporary decisions
+retain their expiry. To change one to an indefinite acceptance, revoke it,
+run a full scan and select `A` during review.
+
+Decisions and review inventory are stored in the private state directory
+as `accepted.json` and `findings.json`. Acceptance and revocation
 are logged in `audit.log`. Neither command changes the approved baseline,
 the scanned files or the configuration.
 

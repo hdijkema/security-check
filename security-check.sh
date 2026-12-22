@@ -542,14 +542,16 @@ sub save_review_state {
 }
 
 sub reviewed {
-    my ($group, $part, $message, $temporary, $file) = @_;
-    my $item = { group => $group, part => $part, message => $message, temporary => $temporary ? 1 : 0 };
+    # Keep the original category flag in the digest so existing approvals still match.
+    # Only the approval's until field controls expiry.
+    my ($group, $part, $message, $legacy_flag, $file) = @_;
+    my $item = { group => $group, part => $part, message => $message, temporary => $legacy_flag ? 1 : 0 };
     $item->{file} = $file if $file;
     my $id = sha256_hex($json->encode($item));
     $observed{$id} = $item;
     my $entry = $accepted->{$id} or return 0;
     fail('Invalid approval record') unless sha256_hex($json->encode($entry->{item})) eq $id
-        && defined($entry->{until}) && $entry->{until} =~ /^\d+$/ && (!$temporary || $entry->{until});
+        && defined($entry->{until}) && $entry->{until} =~ /^\d+$/;
     if ($entry->{until} && $entry->{until} <= time) {
         $expired{$id} = 1;
         return 0;
@@ -664,12 +666,10 @@ sub review_findings {
         my @ids = @{$groups{$group}};
         while (@ids) {
             my (%parts, %files, %rules);
-            my $temporary = 0;
             for my $id (@ids) {
                 my $item = $items->{$id};
                 push @{$parts{$item->{part}}}, $id;
                 $files{$item->{file}{path}} = 1 if $item->{file};
-                $temporary ||= $item->{temporary};
                 my ($rule) = split /: /, $item->{message}, 2;
                 ++$rules{$rule} if $item->{file};
             }
@@ -677,8 +677,7 @@ sub review_findings {
             say "\n$group | " . scalar(@ids) . " findings | " . scalar(@parts) . ' items | ' . scalar(keys %files) . ' files';
             say "  $rules{$_}  $_" for sort keys %rules;
             say 'Example: ' . $items->{$ids[0]}{message};
-            say 'Risk acceptance only, maximum 30 days.' if $temporary;
-            my $cmd = review_prompt(($temporary ? '' : '[A]ccept exact matches  ') .
+            my $cmd = review_prompt('[A]ccept exact matches without expiry  ' .
                 '[T]emporary  [L]ist/select item  [D]etails  [S]kip  [B]ack  [Q]uit: ');
             return 0 if $cmd eq 'q';
             last if $cmd eq 'b';
@@ -697,7 +696,7 @@ sub review_findings {
                 @ids = @{$parts{$parts[$pick-1]}} if $pick =~ /^[1-9]\d*$/ && $pick <= @parts;
                 next;
             }
-            next unless $cmd eq 't' || ($cmd eq 'a' && !$temporary);
+            next unless $cmd eq 't' || $cmd eq 'a';
             my $days = 0;
             if ($cmd eq 't') {
                 $days = review_prompt('Days (1-30): ');

@@ -554,7 +554,7 @@ has 'INFO  SSH accepted login: user=root ip=192.0.2.129 count=1'
 has 'INFO  SSH accepted login: user=user ip=2001:db8:0:1::2 count=1'
 has 'WARN  SSH accepted login: user=user ip=192.0.2.127 count=2'
 run 1 --full
-run 0 --review-findings <<< $'1\nt\n7\nACCEPT'
+run 0 --review-findings <<< $'1\na\nACCEPT'
 has 'Accepted batch'
 run 1 --quick
 has '0 pending, 1 accepted'
@@ -629,9 +629,11 @@ has 'Additional CVE details in local report: 4'
 has 'Additional KEV findings by source:'
 [[ $(grep -c 'CVE-2025-1111' "$FIXTURE/result") == 1 ]]
 # Unchanged CVEs can be accepted together. KEV changes reopen both.
-run 0 --review-findings <<< $'1\nt\n7\nACCEPT\nq'
+run 0 --review-findings <<< $'1\na\nACCEPT\nq'
 has 'Accepted batch'
 cvebatch=$(sed -n 's/.*Accepted batch \([0-9a-f]*\).*/\1/p' "$FIXTURE/result")
+run 0 --list-accepted "$cvebatch"
+has 'expires=never'
 run 1 --full
 has 'VULNERABLE=0 UNVERIFIED=3'
 has '2 accepted'
