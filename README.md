@@ -786,6 +786,12 @@ The first scan records an initial inventory. Later scans count new, changed,
 unchanged and resolved findings, identifying package removal separately. Disappearing
 entries without fix evidence remain unverified while the package is installed.
 Known exploited, actionable, high-urgency and changed findings take priority.
+Individual CVE identifiers in HTML findings link to the Debian Security
+Tracker. The text summary and interactive review show the URL. No lookup is
+performed when generating links. Check the release and source package on
+the tracker. A package match does not establish that the affected feature
+is enabled or reachable on this host.
+
 The summary shows up to 12 priority rows, or fewer if `CVE_MAX_LINES` is
 lower. The same budget covers active and resolved findings. Additional KEV
 findings are grouped by source. Totals include all unverified findings.

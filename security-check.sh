@@ -802,6 +802,19 @@ sub review_audit {
         " expires=$until findings=" . join(',', @$ids) . "\n", '>>');
 }
 
+# Presentation only. Never include a URL in the finding identity.
+sub tracker_link {
+    my ($line) = @_;
+    return unless $line =~ /\A(?:WARN  |INFO  CVE resolved: |[a-z0-9-]+ )?(?:VULNERABLE|UNVERIFIED|FIXED|REMOVED) (CVE-[0-9]{4}-[0-9]{4,})(?= |\z)/;
+    return ($1, "https://security-tracker.debian.org/tracker/$1");
+}
+
+sub with_tracker {
+    my ($line) = @_;
+    my (undef, $url) = tracker_link($line);
+    return $url ? "$line $url" : $line;
+}
+
 sub list_or_revoke {
     my ($mode, $target) = @_;
     my %batches;
@@ -828,7 +841,7 @@ sub list_or_revoke {
         if (defined $target) {
             for my $id (@ids) {
                 my $item = $accepted->{$id}{item};
-                say "$id  $item->{message}";
+                say "$id  " . with_tracker($item->{message});
             }
         }
     }
@@ -880,7 +893,7 @@ sub review_findings {
             my @parts = sort keys %parts;
             say "\n$group | " . scalar(@ids) . " findings | " . scalar(@parts) . ' items | ' . scalar(keys %files) . ' files';
             say "  $rules{$_}  $_" for sort keys %rules;
-            say 'Example: ' . $items->{$ids[0]}{message};
+            say 'Example: ' . with_tracker($items->{$ids[0]}{message});
             say 'V covers future matching runtime entries. A and T cover only the current entries.' if %profiles;
             my $option = %profiles ? '[V]olatile profile  ' : '';
             my $cmd = review_prompt($option . '[A]ccept exact matches without expiry  ' .
@@ -891,7 +904,7 @@ sub review_findings {
             if ($cmd eq 'd') {
                 for my $id (@ids) {
                     my $item = $items->{$id};
-                    say "$id  $item->{message}";
+                    say "$id  " . with_tracker($item->{message});
                     say "  SHA256=$item->{file}{sha256} mode:uid:gid=$item->{file}{metadata}" if $item->{file} && !exists $item->{file}{record};
                 }
                 next;
@@ -1969,7 +1982,7 @@ sub concise_report {
             }
             $text = substr($text, 0, 217) . '...' if length($text) > 220 && exists $budget{$section};
             $text .= " ($counts{$id} occurrences)" if ($counts{$id} // 0) > 1;
-            push @out, $text;
+            push @out, with_tracker($text);
         }
         push @out, "$hidden{$section} more groups in audit.log" if $hidden{$section};
     }
@@ -2020,6 +2033,8 @@ HTML
                    . $escape->($heading) . "</h2>\n";
             next;
         }
+        my ($cve, $url) = tracker_link($line);
+        $line =~ s/ \Q$url\E\z// if $url;
         my $prefix = '';
         if ($line =~ s/^- //) { $prefix = '<b>' . ++$step . '.</b> &nbsp;' }
         elsif ($line =~ s/^(WARN|ERROR|INFO) +//) {
@@ -2027,7 +2042,9 @@ HTML
             my $ink = $label eq 'ERROR' ? '#982c32' : $label eq 'WARN' ? '#904400' : '#476175';
             $prefix = qq{<b style="color:$ink;font-size:12px">$label</b> &nbsp;};
         }
-        $html .= qq{<p style="margin:6px 0;word-break:break-word">$prefix} . $escape->($line) . "</p>\n";
+        my $safe = $escape->($line);
+        $safe =~ s{\Q$cve\E}{<a href="$url" style="color:#075e86;text-decoration:underline">$cve</a>} if $url;
+        $html .= qq{<p style="margin:6px 0;word-break:break-word">$prefix$safe</p>\n};
     }
     return $html . "</main></body></html>\n";
 }

@@ -656,6 +656,12 @@ die unless $msg =~ /multipart\/mixed/ && $msg =~ /multipart\/alternative/ && $ms
 my ($html64) = $msg =~ m{text/html; charset=UTF-8\nContent-Transfer-Encoding: base64\n\n([a-zA-Z0-9+/=\n]+)};
 my $html = MIME::Base64::decode_base64($html64);
 die unless $html =~ /&lt;img src=x&gt;&amp;/ && $html =~ /&lt;server&gt;/ && $html !~ /<img|<server>/;
+my $cve = 'CVE-2026-120664';
+my $url = "https://security-tracker.debian.org/tracker/$cve";
+my $entry = with_tracker("WARN  VULNERABLE $cve source=openssl");
+my $page = html_report("host\nSUMMARY warnings=2 errors=0\n$entry\nWARN  UNVERIFIED TEMP-123\nWARN  VULNERABLE $cve\"><img>\n", 'full', 1);
+die unless $page =~ /href="\Q$url\E"[^>]*>\Q$cve\E<\/a>/ && $page !~ /<img>/;
+die unless (() = $page =~ /href=/g) == 1;
 my ($txt64) = $msg =~ m{filename="security-check-full.txt"\nContent-Transfer-Encoding: base64\n\n([a-zA-Z0-9+/=\n]+)};
 die unless MIME::Base64::decode_base64($txt64) eq $sample;
 my $reports = "$dir/reports";
@@ -772,6 +778,7 @@ done < "$FIXTURE/installed" > "$FIXTURE/details"
 run 1 --full
 has 'VULNERABLE=2 UNVERIFIED=3 UPDATE=1 high=5 KEV=5 initial=5 new=0'
 has 'VULNERABLE CVE-2025-1111 source=shared urgency=high KEV=yes patch=UPDATE'
+has 'https://security-tracker.debian.org/tracker/CVE-2025-1111'
 for vendor in Sury MariaDB third-party; do
     grep -Fq "origin=$vendor" "$LOG/audit.log"
 done
