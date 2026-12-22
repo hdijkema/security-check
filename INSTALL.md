@@ -186,7 +186,10 @@ Check that `Approved:` shows your ID. A clean scan includes
 
 After establishing the baseline, run `sudo security-check.sh --full` and
 use `sudo security-check.sh --review-findings` to review known findings
-by group. See [reviewing groups of findings](README.md#reviewing-groups-of-findings)
+by group. Use `D` to inspect file and package changes before accepting them.
+Use `A` for current exact matches. The optional `V` action also covers future
+entries that meet the displayed runtime profile. Neither changes the baseline.
+See [reviewing groups of findings](README.md#reviewing-groups-of-findings)
 for selection, time limits and revocation.
 
 After the next quarter hour, look for a new entry with `mode=quick`.

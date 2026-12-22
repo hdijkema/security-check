@@ -304,7 +304,7 @@ STATE=$FIXTURE/state
 LOG=$FIXTURE/log
 mkdir -m 700 "$STATE" "$STATE/candidates" "$LOG" "$FIXTURE/quick" "$FIXTURE/full" "$FIXTURE/web"
 mkdir "$FIXTURE/web/cache" "$FIXTURE/web/uploads" "$FIXTURE/code" "$FIXTURE/apache" "$FIXTURE/vhosts"
-mkdir -p "$FIXTURE/full/data/cache" "$FIXTURE/full/data/logs"
+mkdir -p "$FIXTURE/full/data/cache/application" "$FIXTURE/full/tmp/assets" "$FIXTURE/full/data/logs"
 printf 'original\n' > "$FIXTURE/full/data/logs/site.log"
 chmod 755 "$FIXTURE/code"
 printf "code fixture\n" > "$FIXTURE/code/app.php"
@@ -458,6 +458,86 @@ run 0 --status
 has "Approved: $id"
 run 0 --quick
 run 0 --full
+# Per-file integrity review must leave the baseline intact.
+cp "$STATE/current" "$FIXTURE/approved-pointer"
+printf 'reviewed\n' > "$FIXTURE/quick/authorized keys"
+run 1 --full
+has '1 pending'
+run 0 --review-findings <<< $'1\nd\na\nACCEPT'
+has 'previous='
+has 'Accepted batch'
+run 0 --quick
+has '0 pending, 1 accepted'
+grep -q 'authorized' "$STATE/latest-quick.diff"
+printf 'changed again\n' > "$FIXTURE/quick/authorized keys"
+run 1 --full
+has '1 pending'
+printf 'original\n' > "$FIXTURE/quick/authorized keys"
+run 2 --review-findings <<< $'1\na\nACCEPT'
+has 'File changed'
+mv "$FIXTURE/full/config" "$FIXTURE/removed-config"
+run 1 --full
+run 0 --review-findings <<< $'1\na\nACCEPT'
+run 0 --full
+has '0 pending, 1 accepted'
+mv "$FIXTURE/removed-config" "$FIXTURE/full/config"
+
+# A volatile profile covers only data-only cache expressions.
+cache="$FIXTURE/full/data/cache/application"
+echo '<?php return 123;' > "$cache/cronLastRunTime.php"
+run 1 --full
+run 0 --review-findings <<< $'1\nv\nACCEPT'
+has 'literal PHP cache'
+profile_id=$(sed -n 's/.*Accepted batch \([0-9a-f]*\).*/\1/p' "$FIXTURE/result")
+echo '<?php return 456;' > "$cache/cronLastRunTime.php"
+echo '<?php return [1,2,true];' > "$cache/1234567890ab.php"
+run 0 --full
+has '0 pending, 2 accepted'
+echo '<?php return 456; eval($input);' > "$cache/cronLastRunTime.php"
+chmod 755 "$cache/1234567890ab.php"
+run 1 --full
+has '2 pending, 0 accepted'
+echo '<?php return 456;' > "$cache/cronLastRunTime.php"
+run 0 --revoke "$profile_id"
+run 1 --full
+has '2 pending, 0 accepted'
+mv "$cache/"*.php "$FIXTURE/"
+mkdir "$FIXTURE/full/tmp/assets/5fb3e479"
+run 1 --full
+run 0 --review-findings <<< $'1\nv\nACCEPT'
+has 'generated asset directories'
+mkdir "$FIXTURE/full/tmp/assets/abcdef01"
+run 0 --full
+has '0 pending, 2 accepted'
+mv "$FIXTURE/full/tmp/assets/"* "$FIXTURE/"
+
+# Mock dpkg verification, including a missing file and a path with spaces.
+cp "$CONFIG" "$FIXTURE/no-dpkg.ini"
+sed -i 's/^CHECK_DPKG=0/CHECK_DPKG=1/' "$CONFIG"
+cat > "$FIXTURE/bin/dpkg" <<'MOCK'
+#!/bin/bash
+cat "${0%/*}/../verify"
+MOCK
+chmod 700 "$FIXTURE/bin/dpkg"
+printf '??5?????? c %s/pkg file\nmissing     %s/missing\n' "$FIXTURE" "$FIXTURE" > "$FIXTURE/verify"
+echo 'content' > "$FIXTURE/pkg file"
+run 1 --full
+has 'dpkg -V: 2 changed'
+has '3 pending'
+run 0 --review-findings <<< $'1\na\nACCEPT\n1\na\nACCEPT'
+has 'scanner settings'
+run 0 --full
+has '0 pending, 3 accepted'
+echo 'other' > "$FIXTURE/pkg file"
+run 1 --full
+has 'dpkg -V: 1 changed'
+echo 'unknown format' > "$FIXTURE/verify"
+run 1 --full
+has 'Unrecognized dpkg verification output'
+mv "$FIXTURE/no-dpkg.ini" "$CONFIG"
+cmp "$STATE/current" "$FIXTURE/approved-pointer"
+mv "$STATE/accepted.json" "$FIXTURE/integrity-decisions"
+echo 'PASS: central integrity review, stale data, runtime profiles and dpkg findings'
 # Benign log and cache changes remain in the full diff and return success.
 printf 'ordinary data\n' > "$FIXTURE/full/data/cache/item"
 printf 'rotation\n' > "$FIXTURE/full/data/logs/site.log"
@@ -628,7 +708,7 @@ run 1 --full
 run 0 --review-findings <<< $'1\na\nACCEPT'
 has 'Accepted batch'
 run 1 --quick
-has '0 pending, 1 accepted'
+has '1 pending, 1 accepted'
 sed -i 's/192.0.2.127/192.0.2.123/g' "$FIXTURE/bin/journalctl"
 run 1 --quick
 has 'WARN  SSH accepted login: user=user ip=192.0.2.123 count=2'

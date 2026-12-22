@@ -11,7 +11,7 @@ The tool is designed for Debian, Ubuntu and Linux Mint systems using Perl and Ba
 APT and the system journal. It runs locally as root and can be scheduled with
 cron. Findings go to a private audit log, with optional HTML reports and email.
 
-The current version is **1.5.0**, licensed under the [Apache License 2.0](LICENSE).
+The current version is **1.6.0**, licensed under the [Apache License 2.0](LICENSE).
 
 ## Contents
 
@@ -304,17 +304,19 @@ the source and contents of those packages before accepting the group.
 | Key | Action |
 |---|---|
 | `L` | List items and optionally narrow the selection to one extension, file or source package |
-| `D` | Inspect individual findings and, for uploads, file hashes and permissions |
+| `D` | Inspect individual findings, including available file hashes and permissions |
 | `A` | Accept exact matches without expiry in any review group |
 | `T` | Accept the selected risks for 1 to 30 days |
+| `V` | Review a profile for future matching runtime entries, when available |
 | `B` / `S` | Return to the group list or skip this group for this session |
 | `Q` | Quit while retaining confirmed decisions |
 
 Type `ACCEPT` to confirm the displayed selection. One confirmation records
-all selected findings separately and prints a batch ID. No directory is
-allowlisted. The scanner rechecks file hashes before saving. If a file,
-configuration or full inventory changed during review, start a fresh review
-after a new full scan. Scheduled scans can run while you read the menu.
+the selected decisions and prints a batch ID. For `A` and `T` each approval
+covers one exact finding. The scanner rechecks file evidence before saving
+the batch. If a file, configuration or full inventory changed during review,
+run a fresh full scan and restart review. Scheduled scans can run while you
+read the menu.
 
 - Upload approvals include the exact path, SHA-256, mode, owner, group and
   detection message. Archive members are bound to the outer file. New
@@ -328,9 +330,45 @@ after a new full scan. Scheduled scans can run while you read the menu.
   separately. A change in the package version, candidate, origin, urgency,
   patch status or KEV status triggers review again.
   Acceptance never marks a vulnerability as fixed.
-- Integrity changes, symlinks, scanner errors, Apache activity and other
-  non-reviewable warnings retain their existing handling. Use the separate
-  [baseline procedure](#creating-a-trusted-baseline) for integrity changes.
+- Integrity groups cover changes to the scanner settings and entries in
+  the quick and full file manifests. Use `D` to compare earlier and current
+  evidence. Check each path against a trusted deployment or maintenance
+  record before accepting it. Exact decisions include the baseline identity,
+  path, operation, recorded metadata and applicable hashes. They stop matching
+  after a baseline replacement. Full diffs still include accepted changes.
+- Package verification groups cover individual changed and missing paths
+  reported by `dpkg -V`. A changed file must still match its reviewed contents
+  and metadata. A missing file must still be absent. Unrecognized output
+  and verification errors cannot be accepted.
+- Changes to accounts, listening ports and the separate SUID/SGID inventory
+  still require the [baseline procedure](#creating-a-trusted-baseline).
+  Apache activity, upload symlink warnings and scanner errors remain visible.
+
+### Runtime profiles
+
+For recurring generated files, select an integrity group and press `V`
+when offered. The scanner shows each proposed scope, entry type, mode,
+owner and group. Confirm only if the application is expected to generate
+these entries. Even after narrowing the selection with `L`, a profile
+covers **future matching paths** throughout the displayed scope. Other
+findings in the group stay pending. Profiles have no time limit and can
+be revoked with the same commands as exact approvals.
+
+- Under `data/cache/application`, eligible PHP files are named
+  `cronLastRunTime.php` or have a 12–64 hexadecimal character stem. They
+  must fit within 1 MiB and contain a single return of literal data, such
+  as a timestamp or an array. The scanner parses this limited syntax
+  without executing PHP. Function calls and additional statements fail
+  the profile check.
+- Under `tmp/assets`, eligible directories have names of 8–64 hexadecimal
+  characters. The profile does not approve their contents. Review scripts,
+  stylesheets and other files separately as needed.
+- Neither profile matches symlinks, world-writable entries, special permission
+  bits or changes in recorded permissions or ownership. Executable PHP files
+  cannot match. Profiles apply only to integrity reporting and the baseline
+  against which they were reviewed.
+
+### Checking and revoking decisions
 
 Run another full scan to refresh the reports. Exact accepted matches remain
 in the audit log and no longer contribute to the warning count. The console,

@@ -18,7 +18,7 @@ use Cwd 'abs_path';
 umask 0077;
 $ENV{PATH} = '/usr/sbin:/usr/bin:/sbin:/bin';
 $ENV{LC_ALL} = 'C';
-our $VERSION = '1.5.0';
+our $VERSION = '1.6.0';
 our $CONFIG = '/etc/security-check/security.ini';
 our $STATE = '/var/lib/security-check';
 our $LOG = '/var/log/security-check';
@@ -513,6 +513,90 @@ sub routine_data {
     return 1;
 }
 
+# Convert only the scanner's own canonical path representation. No shell
+# interpretation. Re-encoding must reproduce the manifest field byte for byte.
+sub manifest_path {
+    my ($encoded) = @_;
+    my $path = $encoded;
+    if ($path =~ s/^\$'(.*)'\z/$1/) {
+        my %esc = (n => "\n", r => "\r", t => "\t", a => "\a", b => "\b", f => "\f", v => "\x0b", e => "\e");
+        $path =~ s/\\([0-7]{3}|.)/length($1) == 3 ? chr(oct($1)) : ($esc{$1} \/\/ $1)/ge;
+    } else { $path =~ s/\\(.)/$1/g }
+    return unless $path =~ m{\A/} && quoted($path) eq $encoded;
+    return $path;
+}
+
+sub current_record {
+    my ($path) = @_;
+    unless (lstat $path) { return $!{ENOENT} ? 'MISSING' : undef }
+    my $row = record($path) // return;
+    chomp $row;
+    return (split /\t/, $row, 2)[1];
+}
+
+# Accept only literal PHP return values. Functions, variable interpolation,
+# comments, concatenation and extra statements do not match this grammar.
+sub literal_cache {
+    my ($text) = @_;
+    return 0 unless $text =~ /\A<\?php\s+return\s+/igc;
+    my @close;
+    my $value = 1;
+    while (1) {
+        $text =~ /\G\s*/gc;
+        if (@close && $text =~ /\G([\]\)])/gc) {
+            return 0 unless pop(@close) eq $1;
+        } elsif ($value && $text =~ /\G(\[|array\s*\()/igc) {
+            push @close, $1 eq '[' ? ']' : ')';
+            next;
+        } elsif ($value && $text =~ /\G(?:'(?:[^'\\]++|\\.)*+'|-?\d+(?:\.\d+)?|true|false|null)/igc) {
+            # A scalar or an array key.
+        } elsif (!$value && @close && $text =~ /\G(?:,|=>)/gc) {
+            $value = 1;
+            next;
+        } else { return 0 }
+        $value = 0;
+        last unless @close;
+    }
+    return $text =~ /\G\s*;\s*(?:\?>\s*)?\z/gc ? 1 : 0;
+}
+
+my $baseline_token;
+sub runtime_profile {
+    my ($path, $entry, $scope) = @_;
+    return unless $scope && $path !~ m{/(?:\.\.?|)/} && $entry->{'+'} && (!$entry->{'-'} || $entry->{'-'} eq $entry->{'+'});
+    my ($type, $mode, $uid, $gid) = split /\|/, $entry->{'+'};
+    return if oct($mode) & 07002;
+    my $kind;
+    if ($type eq 'directory' && $scope =~ m{/tmp/assets$} && $path =~ m{/[a-f0-9]{8,64}$}i) {
+        $kind = 'generated asset directories';
+    } elsif ($type eq 'regular file' && !(oct($mode) & 0111) && $scope =~ m{/data/cache/application$}
+             && $path =~ m{/(?:cronLastRunTime|[a-f0-9]{12,64})\.php$}i) {
+        sysopen my $fh, $path, O_RDONLY | O_NOFOLLOW | O_NONBLOCK or return;
+        return unless -f $fh;
+        my $data;
+        return unless defined read($fh, $data, 1048577) && length($data) <= 1048576;
+        return unless sha256_hex($data) eq $entry->{'+hash'} && literal_cache($data);
+        $kind = 'literal PHP cache';
+    } else { return }
+    return { group => "Runtime profile / " . quoted($scope), part => $kind,
+        message => "$kind under " . quoted($scope) . " mode:uid:gid=$mode:$uid:$gid",
+        baseline => $baseline_token };
+}
+
+sub integrity_reviewed {
+    my ($encoded, $entry, $category, $dir, $action) = @_;
+    my $path = manifest_path($encoded) // return 0;
+    my ($scope) = $category eq 'runtime data' ? ($path =~ m{\A(.+?/(?:data/cache/application|tmp/assets|data/logs))/}) : ();
+    my $profile = runtime_profile($path, $entry, $scope);
+    my $target = $scope ? quoted($scope) : $dir;
+    my $group = $path eq $CONFIG ? 'Integrity / scanner settings' : "Integrity / $category / $target";
+    my $current = $entry->{'+'} ? "$entry->{'+'}\t$entry->{'+hash'}" : 'MISSING';
+    my $previous = $entry->{'-'} ? "$entry->{'-'} $entry->{'-hash'}" : 'MISSING';
+    my $file = { path => $path, record => $current, baseline => $baseline_token };
+    my $message = "$action: $encoded | previous=$previous | current=" . ($current =~ s/\t/ /r);
+    return reviewed($group, $encoded, $message, 0, $file, $profile);
+}
+
 sub directory_changes {
     my ($name, $rows) = @_;
     my %dirs;
@@ -530,6 +614,10 @@ sub directory_changes {
         my ($type, $mode) = split /\|/, ($entry->{'+'} // '');
         my $critical = $name eq 'privileged.tsv' || ($action eq 'added' && $type =~ /^regular /
             && (oct($mode) & 0111) && ($runtime || $path =~ m{/(?:upload|uploads|tmp)/}));
+        if (!$routine && $name ne 'privileged.tsv' && integrity_reviewed($path, $entry, $category, $dir, $action)) {
+            $routine_rows{$path} = 1;
+            next;
+        }
         my $level = $critical ? 'critical' : $routine ? 'info' : 'warn';
         my $group = $dirs{$level}{"$category in $dir"} //= {};
         push @{$group->{$action}}, $file;
@@ -572,6 +660,9 @@ sub compare {
             my ($side, $path, $meta) = ($1, $2, $3);
             next if $meta eq 'MISSING';
             $paths{$path}{$side} = $meta;
+            my (undef, undef, $hash) = split /\t/;
+            chomp $hash if defined $hash;
+            $paths{$path}{$side . 'hash'} = $hash;
         }
         directory_changes($name, \%paths) if %paths;
     } else { error("Comparison failed: $name") }
@@ -637,11 +728,22 @@ sub save_review_state {
 sub reviewed {
     # Keep the original category flag in the digest so existing approvals still match.
     # Only the approval's until field controls expiry.
-    my ($group, $part, $message, $legacy_flag, $file) = @_;
+    my ($group, $part, $message, $legacy_flag, $file, $profile) = @_;
     my $item = { group => $group, part => $part, message => $message, temporary => $legacy_flag ? 1 : 0 };
     $item->{file} = $file if $file;
+    $item->{profile} = $profile if $profile;
     my $id = sha256_hex($json->encode($item));
     $observed{$id} = $item;
+    if ($profile) {
+        my $key = sha256_hex($json->encode($profile));
+        if (my $policy = $accepted->{$key}) {
+            fail('Invalid runtime profile') unless $json->encode($policy->{item}) eq $json->encode($profile)
+                && defined $policy->{until} && $policy->{until} eq '0';
+            $matched{$id} = 1;
+            note("Runtime profile $key $message");
+            return 1;
+        }
+    }
     my $entry = $accepted->{$id} or return 0;
     fail('Invalid approval record') unless sha256_hex($json->encode($entry->{item})) eq $id
         && defined($entry->{until}) && $entry->{until} =~ /^\d+$/;
@@ -723,7 +825,12 @@ sub list_or_revoke {
         my $expiry = $entry->{until} ? strftime('%FT%TZ', gmtime($entry->{until})) : 'never';
         $expiry .= ' (expired)' if $entry->{until} && $entry->{until} <= time;
         say "$batch  $entry->{item}{group}  count=" . scalar(@ids) . " expires=$expiry";
-        say "$_  $accepted->{$_}{item}{message}" for defined($target) ? @ids : ();
+        if (defined $target) {
+            for my $id (@ids) {
+                my $item = $accepted->{$id}{item};
+                say "$id  $item->{message}";
+            }
+        }
     }
     return 0;
 }
@@ -739,16 +846,17 @@ sub review_findings {
     # Do not block scheduled scans while the operator reads the menu.
     flock($lock, LOCK_UN) or fail('Cannot release scan lock');
     local $| = 1;
-    say "Reviewable findings from full scan $scan->{utc}. Other checks and baseline changes remain separate.";
+    say "Reviewable findings from full scan $scan->{utc}. Decisions leave the baseline unchanged.";
     my %skip;
     while (1) {
         my %groups;
         for my $id (sort keys %$items) {
             next if $accepted->{$id} && (!$accepted->{$id}{until} || $accepted->{$id}{until} > time);
+            next if $items->{$id}{profile} && $accepted->{sha256_hex($json->encode($items->{$id}{profile}))};
             my $g = $items->{$id}{group};
             push @{$groups{$g}}, $id unless $skip{$g};
         }
-        my @groups = sort keys %groups;
+        my @groups = sort { ($a =~ /^Integrity/ ? 1 : 0) <=> ($b =~ /^Integrity/ ? 1 : 0) || $a cmp $b } keys %groups;
         last unless @groups;
         say "\nGroup   Findings   Category";
         printf "%5d   %8d   %s\n", $_ + 1, scalar(@{$groups{$groups[$_]}}), $groups[$_] for 0 .. $#groups;
@@ -758,19 +866,24 @@ sub review_findings {
         my $group = $groups[$choice - 1];
         my @ids = @{$groups{$group}};
         while (@ids) {
-            my (%parts, %files, %rules);
+            my (%parts, %files, %rules, %profiles);
             for my $id (@ids) {
                 my $item = $items->{$id};
                 push @{$parts{$item->{part}}}, $id;
                 $files{$item->{file}{path}} = 1 if $item->{file};
                 my ($rule) = split /: /, $item->{message}, 2;
                 ++$rules{$rule} if $item->{file};
+                if (my $profile = $item->{profile}) {
+                    push @{$profiles{$profile->{message}}}, $id;
+                }
             }
             my @parts = sort keys %parts;
             say "\n$group | " . scalar(@ids) . " findings | " . scalar(@parts) . ' items | ' . scalar(keys %files) . ' files';
             say "  $rules{$_}  $_" for sort keys %rules;
             say 'Example: ' . $items->{$ids[0]}{message};
-            my $cmd = review_prompt('[A]ccept exact matches without expiry  ' .
+            say 'V covers future matching runtime entries. A and T cover only the current entries.' if %profiles;
+            my $option = %profiles ? '[V]olatile profile  ' : '';
+            my $cmd = review_prompt($option . '[A]ccept exact matches without expiry  ' .
                 '[T]emporary  [L]ist/select item  [D]etails  [S]kip  [B]ack  [Q]uit: ');
             return 0 if $cmd eq 'q';
             last if $cmd eq 'b';
@@ -779,7 +892,7 @@ sub review_findings {
                 for my $id (@ids) {
                     my $item = $items->{$id};
                     say "$id  $item->{message}";
-                    say "  SHA256=$item->{file}{sha256} mode:uid:gid=$item->{file}{metadata}" if $item->{file};
+                    say "  SHA256=$item->{file}{sha256} mode:uid:gid=$item->{file}{metadata}" if $item->{file} && !exists $item->{file}{record};
                 }
                 next;
             }
@@ -789,32 +902,49 @@ sub review_findings {
                 @ids = @{$parts{$parts[$pick-1]}} if $pick =~ /^[1-9]\d*$/ && $pick <= @parts;
                 next;
             }
-            next unless $cmd eq 't' || $cmd eq 'a';
+            my @selected = @ids;
+            if ($cmd eq 'v' && %profiles) {
+                @selected = map { @$_ } values %profiles;
+                say 'This covers future matching runtime entries in these scopes, including new paths:';
+                say "  $_" for sort keys %profiles;
+                say 'Only these profiles are accepted. Other findings remain pending.';
+            } else { next unless $cmd eq 't' || $cmd eq 'a' }
             my $days = 0;
             if ($cmd eq 't') {
                 $days = review_prompt('Days (1-30): ');
                 next unless $days =~ /\A(?:[1-9]|[12]\d|30)\z/;
             }
             my $duration = $days ? "for $days days" : 'until revoked or changed';
-            next unless review_prompt("Type ACCEPT to accept " . scalar(@ids) . " findings $duration: ") eq 'accept';
+            my $what = $cmd eq 'v' ? scalar(keys %profiles) . ' runtime profiles' : scalar(@ids) . ' findings';
+            next unless review_prompt("Type ACCEPT to accept $what $duration: ") eq 'accept';
             flock($lock, LOCK_EX | LOCK_NB) or fail('Scan running. Retry review after completion');
             my $current = review_state('accepted')->{entries} // {};
             fail('Review data changed. Restart review') unless $revision eq $json->encode($current)
                 && (file_hash("$STATE/findings.json") // '') eq $snapshot
                 && (file_hash($CONFIG) // '') eq $config_hash;
-            my %checked;
+            my (%checked, %decisions);
+            my $pointer = file_hash("$STATE/current") // '';
             my $until = $days ? time + 86400 * $days : 0;
-            my $batch = substr(sha256_hex(join(':', $$, time, @ids)), 0, 20);
-            for my $id (@ids) {
+            my $batch = substr(sha256_hex(join(':', $$, time, @selected)), 0, 20);
+            for my $id (@selected) {
                 my $item = $items->{$id};
                 fail('Invalid finding digest') unless sha256_hex($json->encode($item)) eq $id;
                 if (my $file = $item->{file}) {
-                    my $now = $checked{$file->{path}} //= file_evidence($file->{path});
-                    fail('Upload changed. Run --full and review again') unless $now && $json->encode($now) eq $json->encode($file);
+                    if (exists $file->{record}) {
+                        fail('Baseline changed. Run --full again') if $file->{baseline} && $file->{baseline} ne $pointer;
+                        my $now = current_record($file->{path});
+                        fail('File changed. Run --full and review again') unless defined $now && $now eq $file->{record};
+                    } else {
+                        my $now = $checked{$file->{path}} //= file_evidence($file->{path});
+                        fail('Upload changed. Run --full and review again') unless $now && $json->encode($now) eq $json->encode($file);
+                    }
                 }
-                $accepted->{$id} = { batch => $batch, until => $until, item => $item };
+                my $decision = $cmd eq 'v' ? $item->{profile} : $item;
+                my $key = sha256_hex($json->encode($decision));
+                $decisions{$key} = { batch => $batch, until => $until, item => $decision };
             }
-            review_audit('accepting', $batch, \@ids, $until);
+            review_audit('accepting', $batch, [sort keys %decisions], $until);
+            $accepted->{$_} = $decisions{$_} for keys %decisions;
             save_review_state('accepted', { entries => $accepted });
             $revision = $json->encode($accepted);
             flock($lock, LOCK_UN) or fail('Cannot release scan lock');
@@ -1300,9 +1430,37 @@ sub package_check {
     my $rc = run("$work/dpkg", 'timeout', $cfg{SCAN_TIMEOUT}, 'dpkg', '-V');
     error("dpkg -V failed (exit $rc)") if $rc;
     error('dpkg -V emitted diagnostics; inspect manually') if -s "$work/dpkg.err";
-    if (-s "$work/dpkg") {
-        finding('dpkg -V reported changed/missing package files (including legitimate configuration changes)');
-        show_lines("$work/dpkg");
+    my $fh = input("$work/dpkg");
+    my %pending;
+    while (<$fh>) {
+        chomp;
+        my $line = $_;
+        # Only accept unambiguous dpkg verification records. Keep unusual
+        # diagnostics visible and independent from per-file decisions.
+        unless (/\A(missing|[.?A-Za-z0-9]{9}) +(?:c +)?(\/[^\x00-\x1f]+)\z/) {
+            finding('Unrecognized dpkg verification output: ' . quoted($line));
+            next;
+        }
+        my ($status, $path) = ($1, $2);
+        my $row = current_record($path);
+        if (!defined($row) || ($status eq 'missing') != ($row eq 'MISSING')) {
+            error('Cannot confirm dpkg result for ' . quoted($path));
+            next;
+        }
+        my $group = $path =~ m{^/etc/} ? 'configuration' : 'package files';
+        my $description = quoted($line) . ' | current=' . ($row =~ s/\t/ /r);
+        note("dpkg verification: $description");
+        next if reviewed("dpkg verification / $group", quoted($path), $description, 0,
+            { path => $path, record => $row });
+        push @{$pending{$group}}, quoted($path);
+    }
+    fail('Cannot read dpkg verification report') if $fh->error;
+    for my $group (sort keys %pending) {
+        my @paths = @{$pending{$group}};
+        my $count = @paths;
+        splice @paths, 3 if $count > 3;
+        finding("dpkg -V: $count changed or missing $group (" . join(', ', @paths) .
+            ($count > 3 ? ', ...' : '') . ')');
     }
 }
 
@@ -1646,8 +1804,13 @@ sub check {
     if ($@) { error('Approved baseline invalid or altered; no comparison possible') }
     elsif (!$old) { error('No approved baseline; heuristic checks only') }
     else {
-        finding('Configuration differs from approved baseline; review scope')
-            if contents("$old/config.sha256") ne contents("$current/config.sha256");
+        $baseline_token = file_hash("$STATE/current") // fail('Cannot identify baseline');
+        if (contents("$old/config.sha256") ne contents("$current/config.sha256")) {
+            my $row = current_record($CONFIG) // fail('Cannot verify current configuration');
+            my $message = 'Configuration differs from approved baseline; review scope';
+            finding($message) unless reviewed('Integrity / scanner settings', quoted($CONFIG),
+                "$message SHA256=$config_hash", 0, { path => $CONFIG, record => $row, baseline => $baseline_token });
+        }
         open my $diff, '>', "$work/changes" or fail('Cannot create diff report');
         compare($old, $current, $_, $diff) for ($type eq 'full' ? @full : @quick);
         close $diff or fail('Cannot close diff report');
@@ -1774,7 +1937,7 @@ sub concise_report {
     push @actions, "Confirm that SSH access as www-data was expected (logins: $login{'www-data'})." if $login{'www-data'};
     push @actions, "Check SSH logins from outside the allowlist." if $checks{access};
     push @actions, "Review flagged HTTP responses and unusual probe activity in the access logs." if $checks{apache};
-    push @actions, "Review changes against the approved baseline before accepting them." if $checks{integrity};
+    push @actions, "Review individual file changes. The approved baseline remains unchanged." if $checks{integrity};
     push @actions, "Review $cves{KEV} known exploited vulnerability records first." if $cves{KEV};
     if ($cves{VULNERABLE} || $cves{UNVERIFIED}) {
         my $patch = $cves{UPDATE} ? "$cves{UPDATE} with matching updates" : "no matching update confirmed";
