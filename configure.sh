@@ -261,7 +261,7 @@ sub wizard {
         $settings{CHECK_UPDATES} = yes('Report pending package upgrades, stale indexes and required reboots?', 1);
         print STDERR "The optional CVE check uses vendor-aware tools and may fetch current security metadata.\n";
         print STDERR "Exact Debian requires debsecan; exact Ubuntu requires the Ubuntu Pro Client (pro). Derivatives are not auto-classified.\n";
-        $settings{CHECK_CVE} = yes('Check installed distribution packages for open vulnerabilities during full scans?', 0);
+        $settings{CHECK_CVE} = yes('Check exposed applications and installed distribution packages for vulnerabilities during full scans?', 0);
         $settings{CHECK_TEMP} = yes('Report executable files in temporary directories?', 1);
         $settings{UPLOAD_QUICK} = yes('Traverse configured upload directories during quick scans?', 1);
     }
@@ -381,6 +381,12 @@ CVE_MAX_LINES=500
 # CVE_KEV_FILE=/etc/security-check/known_exploited_vulnerabilities.json
 # Optional HTTPS lookup of php.net changelogs for Sury PHP on Debian.
 PHP_UPSTREAM_CHECK=0
+# Optional preventive Internet-facing vulnerability monitoring.
+# Enable CHECK_CVE for distribution coverage and document explicit exposure.
+CHECK_PREVENTIVE=auto
+# product|path-or-dpkg-package|version-or-auto|origin|exposure|auth|support-date-or-auto
+# VULNERABILITY_COMPONENTS=nextcloud|/srv/www/nextcloud|auto|upstream|auto|unknown|auto
+# VULNERABILITY_COMPONENTS=apache|apache2|auto|distribution|auto|unknown|unknown
 CHECK_TEMP=VALUE
 UPLOAD_QUICK=VALUE
 

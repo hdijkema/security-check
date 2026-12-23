@@ -18,7 +18,7 @@ use Cwd 'abs_path';
 umask 0077;
 $ENV{PATH} = '/usr/sbin:/usr/bin:/sbin:/bin';
 $ENV{LC_ALL} = 'C';
-our $VERSION = '1.6.3';
+our $VERSION = '1.6.4';
 our $CONFIG = '/etc/security-check/security.ini';
 our $STATE = '/var/lib/security-check';
 our $LOG = '/var/log/security-check';
@@ -182,6 +182,8 @@ sub defaults {
         CVE_BACKEND => 'auto',
         CVE_TIMEOUT => 300,
         CVE_MAX_LINES => 500,
+        CHECK_PREVENTIVE => 'auto',
+        VULNERABILITY_COMPONENTS => [],
         CHECK_TEMP => 1,
         CHECK_OUTBOUND => 0,
         OUTBOUND_MODE => 'all',
@@ -262,12 +264,15 @@ sub load_config {
     my $data = contents($file);
     $config_hash = sha256_hex($data);
     %cfg = parse_ini($data);
+    if ($cfg{CHECK_PREVENTIVE} eq 'auto') {
+        $cfg{CHECK_PREVENTIVE} = $cfg{CHECK_CVE} eq '1' || @{$cfg{VULNERABILITY_COMPONENTS}} ? 1 : 0;
+    }
     for (qw(HTML_RETENTION_DAYS SSH_LOOKBACK_MIN FULL_LOOKBACK_MIN SSH_FAIL_THRESHOLD LOG_TAIL_LINES WEB_MAX_BYTES
             SCAN_TIMEOUT UPLOAD_LOOKBACK_MIN UPLOAD_SAMPLE_BYTES APACHE_5XX_THRESHOLD
             APT_MAX_INDEX_AGE_HOURS UPDATE_MAX_LINES CVE_TIMEOUT CVE_MAX_LINES)) {
         fail("Invalid numeric setting: $_") unless $cfg{$_} =~ /\A[1-9][0-9]{0,8}\z/;
     }
-    for (qw(HTML_REPORT MAIL_REPEAT MAIL_DAILY MAIL_ATTACH CHECK_DPKG CHECK_UPDATES CHECK_CVE PHP_UPSTREAM_CHECK CHECK_TEMP CHECK_OUTBOUND APACHE_AUTO_LOGS UPLOAD_QUICK)) {
+    for (qw(HTML_REPORT MAIL_REPEAT MAIL_DAILY MAIL_ATTACH CHECK_DPKG CHECK_UPDATES CHECK_CVE CHECK_PREVENTIVE PHP_UPSTREAM_CHECK CHECK_TEMP CHECK_OUTBOUND APACHE_AUTO_LOGS UPLOAD_QUICK)) {
         fail("Invalid switch: $_") unless $cfg{$_} =~ /\A[01]\z/;
     }
     fail('Invalid MAIL_FORMAT') unless $cfg{MAIL_FORMAT} =~ /\A(?:text|html)\z/;
@@ -284,6 +289,7 @@ sub load_config {
     @trusted_ssh = map { ssh_network($_) } list('ALLOWED_SSH_IPS');
     fail('Invalid OUTBOUND_MODE') unless $cfg{OUTBOUND_MODE} =~ /\A(all|likely-outbound)\z/;
     fail('Invalid CVE_BACKEND') unless $cfg{CVE_BACKEND} =~ /\A(auto|debsecan|ubuntu-pro)\z/;
+    component_spec($_) for list('VULNERABILITY_COMPONENTS');
     for (list(qw(QUICK_PATHS FULL_PATHS APP_PATHS WEB_ROOTS APACHE_LOGS GITEA_LOGS QUICK_APP_PATHS
                  WEB_CONFIG_PATHS WEB_CODE_ROOTS UPLOAD_ROOTS APACHE_LOG_DIRS APACHE_VHOST_DIRS)),
          $cfg{APACHE_DEFAULT_LOG_DIR}) {
@@ -896,11 +902,11 @@ sub review_findings {
     flock($lock, LOCK_UN) or fail('Cannot release scan lock');
     local $| = 1;
     say "Reviewable findings from full scan $scan->{utc}. Decisions leave the baseline unchanged.";
-    my %skip;
+    my (%skip, %skip_ids);
     while (1) {
         my %groups;
         for my $id (sort keys %$items) {
-            next if $accepted->{$id} && (!$accepted->{$id}{until} || $accepted->{$id}{until} > time);
+            next if $skip_ids{$id} || ($accepted->{$id} && (!$accepted->{$id}{until} || $accepted->{$id}{until} > time));
             next if $items->{$id}{profile} && $accepted->{sha256_hex($json->encode($items->{$id}{profile}))};
             my $g = $items->{$id}{group};
             push @{$groups{$g}}, $id unless $skip{$g};
@@ -909,11 +915,29 @@ sub review_findings {
         last unless @groups;
         say "\nGroup   Findings   Category";
         printf "%5d   %8d   %s\n", $_ + 1, scalar(@{$groups{$groups[$_]}}), $groups[$_] for 0 .. $#groups;
-        my $choice = review_prompt('Group number or [Q]uit: ');
+        my $choice = review_prompt('Group number, [R]ecursive directory or [Q]uit: ');
         last if $choice eq 'q';
-        next unless $choice =~ /^[1-9]\d*$/ && $choice <= @groups;
-        my $group = $groups[$choice - 1];
-        my @ids = @{$groups{$group}};
+        my ($group, @ids);
+        if ($choice eq 'r') {
+            # Keep case and whitespace in paths; review_prompt is for commands.
+            print 'Absolute directory path (includes all subdirectories): ';
+            my $dir = <STDIN>;
+            last unless defined $dir;
+            chomp $dir;
+            $dir =~ s{/+\z}{} unless $dir eq '/';
+            next unless $dir =~ m{\A/} && $dir !~ m{/(?:\.\.?)(?:/|\z)};
+            my $prefix = $dir eq '/' ? '/' : "$dir/";
+            @ids = grep {
+                my $path = $items->{$_}{file} ? $items->{$_}{file}{path} : '';
+                $path eq $dir || index($path, $prefix) == 0
+            } sort map { @$_ } values %groups;
+            $group = 'Directory / ' . quoted($dir);
+            say scalar(@ids) . ' findings in selected directory tree.';
+        } else {
+            next unless $choice =~ /^[1-9]\d*$/ && $choice <= @groups;
+            $group = $groups[$choice - 1];
+            @ids = @{$groups{$group}};
+        }
         while (@ids) {
             my (%parts, %files, %rules, %profiles);
             for my $id (@ids) {
@@ -933,10 +957,14 @@ sub review_findings {
             say 'V covers future matching runtime entries. A and T cover only the current entries.' if %profiles;
             my $option = %profiles ? '[V]olatile profile  ' : '';
             my $cmd = review_prompt($option . '[A]ccept exact matches without expiry  ' .
-                '[T]emporary  [L]ist/select item  [D]etails  [S]kip  [B]ack  [Q]uit: ');
+                '[T]emporary  [L]ist/select item  [F]ile  [D]etails  [S]kip  [B]ack  [Q]uit: ');
             return 0 if $cmd eq 'q';
             last if $cmd eq 'b';
-            if ($cmd eq 's') { $skip{$group} = 1; last }
+            if ($cmd eq 's') {
+                if ($group =~ /^Directory \/ /) { $skip_ids{$_}=1 for @ids }
+                else { $skip{$group} = 1 }
+                last;
+            }
             if ($cmd eq 'd') {
                 for my $id (@ids) {
                     my $item = $items->{$id};
@@ -949,6 +977,15 @@ sub review_findings {
                 printf "%5d  %s (%d)\n", $_ + 1, $parts[$_], scalar(@{$parts{$parts[$_]}}) for 0 .. $#parts;
                 my $pick = review_prompt('Select one number or Enter to keep all: ');
                 @ids = @{$parts{$parts[$pick-1]}} if $pick =~ /^[1-9]\d*$/ && $pick <= @parts;
+                next;
+            }
+            if ($cmd eq 'f') {
+                my @paths = sort keys %files;
+                next unless @paths;
+                printf "%5d  %s\n", $_ + 1, quoted($paths[$_]) for 0 .. $#paths;
+                my $pick = review_prompt('Select one file number or Enter to keep all: ');
+                @ids = grep { $items->{$_}{file} && $items->{$_}{file}{path} eq $paths[$pick - 1] } @ids
+                    if $pick =~ /^[1-9]\d*$/ && $pick <= @paths;
                 next;
             }
             my @selected = @ids;
@@ -1760,6 +1797,7 @@ sub php_candidate {
     return $rc == 0 ? 'update-available' : $rc == 1 ? 'not-newer' : 'unknown';
 }
 
+my (%preventive_debian, %preventive_origins, $preventive_debian_complete);
 sub debian_report {
     my ($suite) = @_;
     my $groups = debsecan_entries(contents("$work/cve"), $suite);
@@ -1773,6 +1811,7 @@ sub debian_report {
         for my $name (keys %{$packages->{$source}}) {
             for my $version (keys %{$packages->{$source}{$name}}) {
                 my $vendor = origin($policy->{$name}, $version);
+                $preventive_origins{"$name $version"} = $vendor if $cfg{CHECK_PREVENTIVE};
                 next if $vendor eq 'Debian';
                 if ($vendor eq 'unknown') { $unmapped{$source} = 1; next }
 
@@ -1834,6 +1873,7 @@ sub debian_report {
             }
         }
         $groups->{$key} = $g;
+        $preventive_debian{$key} = $g if $cfg{CHECK_PREVENTIVE};
         my $change = $initial ? 'initial' : !$old->{$key} ? 'new' : $g->{line} ne $previous ? 'changed' : 'unchanged';
         my $priority_group = $g->{line} =~ / KEV=yes / ? 'KEV' : $g->{line} =~ / patch=UPDATE / ? 'Update available'
                            : $g->{urgency} eq 'high' ? 'High urgency' : $status;
@@ -1877,7 +1917,7 @@ sub debian_report {
     my $summary = join(' ', (map { "$_=" . ($counts{$_} // 0) } qw(VULNERABLE UNVERIFIED UPDATE high KEV)),
                             (map { "$_=" . ($changes{$_} // 0) } qw(initial new changed resolved unchanged)));
     $summary .= " accepted=$counts{accepted}" if $counts{accepted};
-    ($counts{VULNERABLE} || $counts{UNVERIFIED}) ? finding("Debian CVEs: $summary") : note("Debian CVEs: $summary");
+    (!$cfg{CHECK_PREVENTIVE} && ($counts{VULNERABLE} || $counts{UNVERIFIED})) ? finding("Debian CVEs: $summary") : note("Debian CVEs: $summary");
     my $shown = 0;
     my %critical;
     for my $row (sort { $a->[0] <=> $b->[0] || $a->[2] cmp $b->[2] } @rows) {
@@ -1886,7 +1926,7 @@ sub debian_report {
             my ($brief) = split / [^ ]+ installed=/, $line, 2;
             if ($change eq 'resolved') { note("CVE resolved: $brief") }
             else {
-                finding("$brief [$change]");
+                $cfg{CHECK_PREVENTIVE} ? note("$brief [$change]") : finding("$brief [$change]");
                 note("CVE detail: $line [$change]");
             }
             ++$shown;
@@ -1903,6 +1943,7 @@ sub debian_report {
     my $digest = Digest::SHA->new(256);
     $digest->add($groups->{$_}{line}, "\n") for sort keys %$groups;
     note('CVE snapshot ' . $digest->hexdigest);
+    $preventive_debian_complete = 1 unless $incomplete;
     return note('Previous CVE history retained because PHP coverage is incomplete') if $incomplete;
     write_file("$work/cve.json", encode_json($groups));
     rename "$work/cve.json", $file or fail('Cannot save CVE history');
@@ -1939,7 +1980,605 @@ sub vulnerability_check {
         else { note('Ubuntu security status returned no non-zero security-update count') }
         show_lines("$work/cve", $limit);
     }
-    note('CVE scope covers distribution packages only; review containers, vendored code and application dependencies separately');
+    note('Distribution CVE backend covers distribution packages; application and dependency coverage is separate');
+}
+
+# Public product identifiers only. Local paths are never sent to advisory APIs.
+sub component_products {
+    return (
+        gitea => ['go-gitea/gitea', 'v', 'gitea', 'code.gitea.io/gitea'],
+        nextcloud => ['nextcloud/server', 'v', 'nextcloud', 'nextcloud/server'],
+        espocrm => ['espocrm/espocrm', '', 'espocrm', 'espocrm/espocrm'],
+        limesurvey => ['LimeSurvey/LimeSurvey', '', 'limesurvey', 'limesurvey/limesurvey'],
+        wordpress => ['WordPress/WordPress', '', 'wordpress', 'wordpress/wordpress'],
+        apache => ['apache/httpd', '', 'apache-http-server', 'apache/httpd'],
+        php => ['php/php-src', 'php-', 'php', 'php/php-src'],
+        mariadb => ['MariaDB/server', 'mariadb-', 'mariadb', 'mariadb/server'],
+    );
+}
+
+sub component_spec {
+    my ($entry) = @_;
+    my ($product, $path, $version, $origin, $exposure, $auth, $support, @extra) = split /\|/, $entry, -1;
+    my %products = component_products();
+    fail('Invalid VULNERABILITY_COMPONENTS: product|path-or-package|version|origin|exposure|auth|support')
+        unless !@extra && defined $support && ($products{$product} || $product =~ m{\Agithub:[a-zA-Z0-9][a-zA-Z0-9_.-]*/[a-zA-Z0-9][a-zA-Z0-9_.-]*\z})
+        && $path =~ m{\A(?:/[^\x00-\x1f]+|[a-z0-9][a-z0-9.+:-]*)\z}
+        && $version =~ /\A(?:auto|[0-9v][a-zA-Z0-9.+:~_-]{0,80})\z/
+        && $origin =~ /\A(?:upstream|distribution|external|unknown)\z/
+        && $exposure =~ /\A(?:auto|public|private|unknown)\z/
+        && $auth =~ /\A(?:none|required|unknown)\z/
+        && $support =~ /\A(?:auto|unknown|\d{4}-\d{2}-\d{2})\z/;
+    return { product=>$product, path=>$path, version=>$version, origin=>$origin,
+             exposure=>$exposure, auth=>$auth, support=>$support };
+}
+
+sub component_version_files {
+    return (
+        nextcloud => ['version.php', qr/\$OC_VersionString\s*=\s*['"]([0-9.]+)['"]/],
+        wordpress => ['wp-includes/version.php', qr/\$wp_version\s*=\s*['"]([0-9.]+)['"]/],
+        espocrm => ['data/config.php', qr/['"]version['"]\s*=>\s*['"]([0-9.]+)['"]/],
+        limesurvey => ['application/config/version.php', qr/\$config\[['"]versionnumber['"]\]\s*=\s*['"]([0-9.]+)['"]/],
+    );
+}
+
+# Read version metadata as text; never execute application code or PHP.
+sub component_version {
+    my ($c) = @_;
+    return $c->{version} unless $c->{version} eq 'auto';
+    my $path = $c->{path};
+    if ($path !~ m{^/}) {
+        my $result = capture('dpkg-query', '-W', '-f=$' . '{db:Status-Status} $' . '{Version}', '--', $path);
+        return $1 if defined $result && $result =~ /\Ainstalled ([0-9][A-Za-z0-9.+:~_-]{0,80})\z/;
+        return;
+    }
+    my %files = component_version_files();
+    if (my $spec = $files{$c->{product}}) {
+        sysopen my $fh, "$path/$spec->[0]", O_RDONLY | O_NOFOLLOW | O_NONBLOCK or return;
+        return unless -f $fh;
+        my $data = '';
+        return unless defined read($fh, $data, 1048577) && length($data) <= 1048576;
+        return $1 if $data =~ $spec->[1];
+    } elsif ($c->{product} eq 'gitea' && -f $path && !-l $path) {
+        # go version -m parses Go build metadata without executing the binary.
+        my ($go) = grep { -f $_ && -x $_ } (map { "$_/go" } split /:/, $ENV{PATH});
+        return unless $go;
+        my $data = capture('timeout', 10, $go, 'version', '-m', $path);
+        return $1 if defined $data && $data =~ /^\s+mod\s+code\.gitea\.io\/gitea\s+v([0-9.]+)\s/m;
+    }
+    return;
+}
+
+our $advisory_deadline;
+sub advisory_json {
+    my ($url, $body, $next_link) = @_;
+    my $remaining = defined $advisory_deadline ? $advisory_deadline - time : 25;
+    return if $remaining <= 0;
+    my $timeout = $remaining < 25 ? $remaining : 25;
+    my $result = eval {
+        require HTTP::Tiny;
+        local $SIG{ALRM} = sub { die "Advisory lookup timeout\n" };
+        alarm $timeout;
+        my $http = HTTP::Tiny->new(verify_SSL => 1, timeout => ($timeout < 15 ? $timeout : 15), max_redirect => 0, max_size => 32*1024*1024,
+            agent => "security-check/$VERSION");
+        my $response = defined $body
+            ? $http->post($url, { headers => {'content-type'=>'application/json'}, content => encode_json($body) })
+            : $http->get($url, {headers=>{'accept'=>'application/json'}});
+        fail("HTTP status $response->{status}") unless $response->{success};
+        if ($next_link) {
+            ($$next_link) = ($response->{headers}{link} // '') =~ /<([^>]+)>\s*;\s*rel="next"/;
+        }
+        decode_json($response->{content});
+    };
+    alarm 0;
+    return $result;
+}
+
+sub numeric_version {
+    my ($v) = @_;
+    return unless defined $v && $v =~ /\Av?(\d+(?:\.\d+){1,3})\z/;
+    my @parts = split /\./, $1;
+    return if grep { length > 8 } @parts;
+    push @parts, 0 while @parts < 4;
+    return \@parts;
+}
+
+sub version_cmp {
+    my ($a, $b) = map { numeric_version($_) } @_;
+    return unless $a && $b;
+    for (0..3) { return $a->[$_] <=> $b->[$_] if $a->[$_] != $b->[$_] }
+    return 0;
+}
+
+# Evaluate common numeric GitHub advisory operators. Other syntax is unknown.
+sub advisory_range {
+    my ($version, $range) = @_;
+    return unless defined $range && $range =~ /\d/;
+    my $unknown;
+    for my $branch (split /\s*\|\|\s*/, $range) {
+        return unless $branch =~ /\d/;
+        my ($matched, $uncertain) = (1, 0);
+        for my $term (split /\s*,\s*/, $branch) {
+            unless ($term =~ /\A\s*(<=|>=|<|>|==|=)?\s*(v?\d+(?:\.\d+){1,3})\s*\z/) {
+                $uncertain = 1; next;
+            }
+            my ($op, $target) = ($1 // '=', $2);
+            my $cmp = version_cmp($version, $target);
+            if (!defined $cmp) { $uncertain = 1; next }
+            $matched &&= $op eq '<' ? $cmp < 0 : $op eq '<=' ? $cmp <= 0 :
+                $op eq '>' ? $cmp > 0 : $op eq '>=' ? $cmp >= 0 : $cmp == 0;
+        }
+        return 1 if $matched && !$uncertain;
+        $unknown ||= $matched && $uncertain;
+    }
+    return $unknown ? undef : 0;
+}
+
+sub exposure_evidence {
+    my ($c, $listeners, $roots, $web_ports) = @_;
+    return $c->{exposure} unless $c->{exposure} eq 'auto';
+    my %ports_web = map { $_=>1 } (80,443,8080,8443,@{$web_ports // []});
+    my $web = grep { /:(\d+)\z/ && $ports_web{$1} } @$listeners;
+    my $path = $c->{path} =~ m{^/} ? abs_path($c->{path}) // '' : '';
+    return 'possible-public' if $web && $path &&
+        grep { $_ eq $path || index("$_/", "$path/") == 0 || index("$path/", "$_/") == 0 } @$roots;
+    return 'possible-public' if $web && $c->{product} =~ /^(?:apache|php)$/;
+    my %ports = (apache => qr/:(?:80|443|8080|8443)\z/, php => qr/:(?:80|443|8080|8443)\z/,
+                 gitea => qr/:(?:3000|80|443)\z/, mariadb => qr/:3306\z/);
+    return 'possible-public' if $ports{$c->{product}} && grep { /$ports{$c->{product}}/ } @$listeners;
+    return 'unknown';
+}
+
+sub web_exposure_config {
+    my (@roots, @ports);
+    for my $file (@_) {
+        next unless -f $file || -l $file;
+        my $realfile = abs_path($file);
+        my $fh;
+        unless (defined $realfile && sysopen($fh, $realfile, O_RDONLY | O_NOFOLLOW | O_NONBLOCK)) {
+            finding('PREVENTIVE UNKNOWN cannot inspect web server configuration ' . quoted($file)); next;
+        }
+        unless (-f $fh && -s $fh <= 1024*1024) {
+            finding('PREVENTIVE UNKNOWN unsupported or oversized web server configuration ' . quoted($file)); next;
+        }
+        while (<$fh>) {
+            if (/^\s*(?:<VirtualHost|Listen|listen)\s+([^;>]+)/i) {
+                my $declarations = $1;
+                for my $address (split /\s+/, $declarations) {
+                    push @ports, $1 if $address =~ /(?:^|:)(\d+)$/ && $1 > 0 && $1 <= 65535;
+                }
+            }
+            next unless /^\s*(?:DocumentRoot|root)\s+(?:"([^"]+)"|'([^']+)'|([^;\s]+))/i;
+            my $path = $1 // $2 // $3;
+            next unless $path =~ m{^/} && -d $path;
+            my $real = abs_path($path);
+            push @roots, $real if defined $real && $real ne '/';
+        }
+    }
+    return (\@roots, \@ports);
+}
+
+sub exposure_inventory {
+    my @listeners;
+    if (sockets('-H', '-lntu')) { finding('PREVENTIVE UNKNOWN exposure: socket inventory unavailable') }
+    else {
+        for (split /\n/, contents("$work/ss")) {
+            my @row = split;
+            next unless ($row[0] // '') eq 'tcp';
+            my $bind = $row[4] // '';
+            next if $bind =~ /^(?:127\.|\[?::1\]?:)/;
+            push @listeners, $bind;
+        }
+    }
+    my ($roots,$ports) = web_exposure_config('/etc/apache2/apache2.conf', '/etc/apache2/ports.conf',
+        glob('/etc/apache2/sites-enabled/*'), glob('/etc/apache2/sites_enabled/*'), glob('/etc/apache2/conf-enabled/*.conf'),
+        '/etc/apache/apache.conf', glob('/etc/apache/sites_enabled/*'), glob('/etc/apache/sites-enabled/*'),
+        '/etc/nginx/nginx.conf', glob('/etc/nginx/sites-enabled/*'), glob('/etc/nginx/sites_enabled/*'), glob('/etc/nginx/conf.d/*.conf'));
+    return (\@listeners, $roots, $ports);
+}
+
+sub fresh_date {
+    my ($date, $days) = @_;
+    return unless defined $date && $date =~ /^(\d{4})-(\d{2})-(\d{2})/;
+    my ($y,$m,$d) = ($1,$2,$3);
+    require Time::Local;
+    my $stamp = eval { Time::Local::timegm(0,0,0,$d,$m-1,$y) };
+    return defined $stamp && $stamp <= time + 86400 && time - $stamp <= $days*86400;
+}
+
+sub preventive_kev {
+    my $data;
+    if (length $cfg{CVE_KEV_FILE}) {
+        my $path = $cfg{CVE_KEV_FILE};
+        $data = eval { trusted($path) && (-s $path) < 32*1024*1024 && decode_json(contents($path)) };
+    } else {
+        $data = advisory_json('https://www.cisa.gov/sites/default/files/feeds/known_exploited_vulnerabilities.json');
+        unless (ref $data eq 'HASH' && ref $data->{vulnerabilities} eq 'ARRAY'
+                && fresh_date($data->{dateReleased},14)) {
+            note('CISA KEV primary source unavailable or stale; trying the official GitHub mirror');
+            $data = advisory_json('https://raw.githubusercontent.com/cisagov/kev-data/develop/known_exploited_vulnerabilities.json');
+        }
+    }
+    return unless ref $data eq 'HASH' && ref $data->{vulnerabilities} eq 'ARRAY'
+        && fresh_date($data->{dateReleased},14);
+    my %ids;
+    for (@{$data->{vulnerabilities}}) {
+        return unless ref eq 'HASH' && ($_->{cveID} // '') =~ /\ACVE-\d{4}-\d+\z/;
+        $ids{$_->{cveID}} = 1;
+    }
+    return \%ids;
+}
+
+sub preventive_epss {
+    my (@ids) = @_;
+    my %scores;
+    while (@ids) {
+        my @batch = splice @ids, 0, 60;
+        my $data = advisory_json('https://api.first.org/data/v1/epss?cve=' . join(',', @batch) . '&limit=100');
+        return unless ref $data eq 'HASH' && ref $data->{data} eq 'ARRAY';
+        for (@{$data->{data}}) {
+            next unless ref eq 'HASH' && ($_->{cve} // '') =~ /\ACVE-\d{4}-\d+\z/
+                && ($_->{epss} // '') =~ /\A(?:0(?:\.\d+)?|1(?:\.0+)?)\z/
+                && fresh_date($_->{date},2);
+            $scores{$_->{cve}} = 0 + $_->{epss};
+        }
+    }
+    return \%scores;
+}
+
+sub preventive_priority {
+    my ($v, $exposure, $kev, $epss, $auth) = @_;
+    my $vector = $v->{vector} // '';
+    my $severity = lc($v->{severity} // '');
+    my $network = $vector =~ /(?:^|\/)AV:N(?:\/|$)/;
+    my $public = $exposure =~ /^(?:public|possible-public)$/;
+    my $score = cvss3_score($vector);
+    if (defined $score && !$severity) {
+        $severity = $score >= 9 ? 'critical' : $score >= 7 ? 'high' : $score >= 4 ? 'medium' : 'low';
+    }
+    my $critical = $severity eq 'critical' || (defined $score && $score >= 9);
+    my $unauth = $vector =~ /(?:^|\/)PR:N(?:\/|$)/ && $vector =~ /(?:^|\/)UI:N(?:\/|$)/;
+    # Known exploited or critical network attacks on exposed services are first.
+    return 'URGENT' if $public && $network && ($kev || ($critical && $unauth && $auth ne 'required'));
+    return 'HIGH' if $public && $network && ($critical || $kev);
+    return 'UNKNOWN' if !$severity || !$vector || $exposure eq 'unknown';
+    return 'HIGH' if $critical || $kev;
+    return 'MEDIUM' if $severity =~ /^(?:high|medium|moderate)$/;
+    return 'LOW' if $severity eq 'low';
+    return 'UNKNOWN';
+}
+
+sub cvss3_critical { (cvss3_score($_[0]) // -1) >= 9 }
+
+sub cvss3_score {
+    my ($vector) = @_;
+    return unless $vector =~ /^CVSS:3\.[01]\//;
+    my %m = $vector =~ /\/(AV|AC|PR|UI|S|C|I|A):([A-Z])/g;
+    my %av = (N=>.85,A=>.62,L=>.55,P=>.2);
+    my %ac = (L=>.77,H=>.44);
+    my %ui = (N=>.85,R=>.62);
+    my %impact = (H=>.56,L=>.22,N=>0);
+    return unless exists $av{$m{AV}//''} && exists $ac{$m{AC}//''}
+        && exists $ui{$m{UI}//''} && ($m{S}//'') =~ /^[UC]$/
+        && ($m{PR}//'') =~ /^[NLH]$/ && !grep { !exists $impact{$m{$_}//''} } qw(C I A);
+    my %pr = $m{S} eq 'C' ? (N=>.85,L=>.68,H=>.5) : (N=>.85,L=>.62,H=>.27);
+    my $isc = 1 - (1-$impact{$m{C}})*(1-$impact{$m{I}})*(1-$impact{$m{A}});
+    my $imp = $m{S} eq 'U' ? 6.42*$isc : 7.52*($isc-.029)-3.25*($isc-.02)**15;
+    return 0 if $imp <= 0;
+    my $score = ($imp + 8.22*$av{$m{AV}}*$ac{$m{AC}}*$pr{$m{PR}}*$ui{$m{UI}}) * ($m{S} eq 'C' ? 1.08 : 1);
+    # CVSS 3 base scores round up to one decimal place.
+    $score = 10 if $score > 10;
+    return POSIX::ceil(($score - 1e-10)*10)/10;
+}
+
+sub component_support {
+    my ($c, $product, $version) = @_;
+    my $date = $c->{support};
+    my $source = 'configured vendor support date';
+    if ($date eq 'auto' && $product && $c->{path} =~ m{^/} && $c->{origin} =~ /^(?:upstream|unknown)$/) {
+        my $data = advisory_json("https://endoflife.date/api/v1/products/$product/");
+        return unless ref $data eq 'HASH' && ref $data->{result} eq 'HASH'
+            && ref $data->{result}{releases} eq 'ARRAY' && fresh_date($data->{generated_at},7);
+        my @matches = sort { length($b->{name}) <=> length($a->{name}) }
+            grep { ref eq 'HASH' && defined $_->{name} && $version =~ /^\Q$_->{name}\E(?:\.|$)/ } @{$data->{result}{releases}};
+        return unless @matches && defined $matches[0]{isEol};
+        $source = "https://endoflife.date/$product";
+        $date = $matches[0]{eolFrom} // return;
+    }
+    return unless $date =~ /^\d{4}-\d{2}-\d{2}$/;
+    return ($date, $source);
+}
+
+sub component_advisories {
+    my ($repo,$tag,$package,$version,$label,$name,$complete) = @_;
+    $version =~ s/^v//;
+    my %records;
+    my @queries = ({package=>{ecosystem=>'GIT',name=>"https://github.com/$repo.git"},version=>"$tag$version"});
+    push @queries, {package=>{ecosystem=>'Go',name=>$package},version=>"v$version"} if $name eq 'gitea';
+    push @queries, {package=>{ecosystem=>'Packagist',name=>$package},version=>$version}
+        if $name =~ /^(?:nextcloud|espocrm|limesurvey|wordpress)$/;
+    for my $query (@queries) {
+    my $page;
+    for (1..5) {
+        $query->{page_token} = $page if defined $page;
+        my $data = advisory_json('https://api.osv.dev/v1/query',$query);
+        unless (ref $data eq 'HASH' && (!exists $data->{vulns} || ref $data->{vulns} eq 'ARRAY')) {
+            $$complete = 0 if $complete;
+            finding("PREVENTIVE UNKNOWN $label: OSV source unavailable or invalid"); last;
+        }
+        for my $v (@{$data->{vulns} // []}) {
+            next unless ref $v eq 'HASH' && !$v->{withdrawn} && ($v->{id} // '') =~ /\A[A-Za-z0-9-]{1,100}\z/;
+            my ($cve) = grep { /\ACVE-\d{4}-\d+\z/ } ($v->{id}, @{$v->{aliases} // []});
+            my ($vector) = grep { /^(?:CVSS:|AV:)/ } map { $_->{score} // '' } grep { ref eq 'HASH' } @{$v->{severity} // []};
+            my %fix;
+            for my $affected (@{$v->{affected} // []}) {
+                for my $range (@{$affected->{ranges} // []}) {
+                    next unless ($range->{repo} // '') =~ m{\Ahttps://github\.com/\Q$repo\E(?:\.git)?/?\z}i
+                        || ($affected->{package}{name} // '') eq $query->{package}{name}
+                        && ($affected->{package}{ecosystem} // '') eq $query->{package}{ecosystem};
+                    for my $event (@{$range->{events} // []}) {
+                        if (($event->{fixed} // '') =~ /\Av?\d+(?:\.\d+){1,3}\z/) {
+                            my $cmp = version_cmp($event->{fixed},$version);
+                            $fix{$event->{fixed}} = 1 if defined $cmp && $cmp > 0;
+                        }
+                    }
+                }
+            }
+            my $id = $cve // $v->{id};
+            $records{$id} = {id=>$id,cve=>$cve,severity=>$v->{database_specific}{severity} // '',
+                vector=>$vector // '',fix=>join(',',sort keys %fix),source=>"https://osv.dev/vulnerability/$v->{id}"};
+        }
+        $page = $data->{next_page_token};
+        last unless defined $page && length $page;
+        if ($_ == 5) { $$complete = 0 if $complete; finding("PREVENTIVE UNKNOWN $label: OSV pagination limit reached") }
+    }
+    }
+    # Published repository advisories are vendor-authored. Also query GitHub's
+    # global reviewed database when the product has a known ecosystem name.
+    my @feeds = (["https://api.github.com/repos/$repo/security-advisories?state=published&per_page=100", "https://github.com/$repo/security/advisories"]);
+    my $ecosystem = $name eq 'gitea' ? 'go' : $name =~ /^(?:nextcloud|espocrm|limesurvey|wordpress)$/ ? 'composer' : '';
+    if ($ecosystem) {
+        my $affects = "$package\@" . ($ecosystem eq 'go' ? 'v' : '') . $version;
+        $affects =~ s/([^a-zA-Z0-9_.-])/sprintf('%%%02X',ord $1)/ge;
+        push @feeds, ["https://api.github.com/advisories?type=reviewed&ecosystem=$ecosystem&affects=$affects&per_page=100",
+            'https://github.com/advisories'];
+    }
+    for my $feed (@feeds) {
+        my $url = $feed->[0];
+        my ($endpoint) = split /\?/, $url, 2;
+        for my $n (1..5) {
+            my $next;
+            my $data = advisory_json($url,undef,\$next);
+            unless (ref $data eq 'ARRAY') {
+                $$complete = 0 if $complete;
+                finding("PREVENTIVE UNKNOWN $label: GitHub advisory source unavailable ($feed->[1])"); last;
+            }
+            for my $v (@$data) {
+                next unless ref $v eq 'HASH' && !$v->{withdrawn_at} && ($v->{ghsa_id} // '') =~ /\AGHSA-[a-z0-9-]+\z/;
+                for my $a (@{$v->{vulnerabilities} // []}) {
+                    next unless lc($a->{package}{name} // '') eq lc($package) ||
+                        lc($a->{package}{name} // '') eq lc($repo) || lc($a->{package}{name} // '') eq lc($name);
+                    my $match = advisory_range($version,$a->{vulnerable_version_range});
+                    unless (defined $match) {
+                        $$complete = 0 if $complete;
+                        finding("PREVENTIVE UNKNOWN $label: verify range at https://github.com/advisories/$v->{ghsa_id}"); next;
+                    }
+                    next unless $match;
+                    my $cve = ($v->{cve_id} // '') =~ /\ACVE-\d{4}-\d+\z/ ? $v->{cve_id} : undef;
+                    my $id = $cve // $v->{ghsa_id};
+                    my $previous = $records{$id} // {};
+                    my $fixed = $a->{patched_versions} // $a->{first_patched_version};
+                    $fixed = $fixed->{identifier} if ref $fixed eq 'HASH';
+                    $records{$id} = {id=>$id,cve=>$cve,severity=>$v->{severity} || $previous->{severity} || '',
+                        vector=>$v->{cvss_severities}{cvss_v3}{vector_string} || $v->{cvss}{vector_string} ||
+                            $v->{cvss_severities}{cvss_v4}{vector_string} || $previous->{vector} || '',
+                        fix=>$fixed || $previous->{fix} || '',
+                        source=>"$feed->[1]/$v->{ghsa_id}"};
+                }
+            }
+            last unless defined $next;
+            # GitHub can switch from the named repository path to its numeric
+            # repository ID in the first cursor link. Pin subsequent pages.
+            if ($endpoint eq "https://api.github.com/repos/$repo/security-advisories" &&
+                    $next =~ m{\A(https://api\.github\.com/repositories/\d+/security-advisories)\?[^#\r\n]*\z}) {
+                $endpoint = $1;
+            }
+            unless ($next =~ /^\Q$endpoint\E\?[^#\r\n]*$/) {
+                $$complete = 0 if $complete;
+                finding("PREVENTIVE UNKNOWN $label: unexpected GitHub pagination link"); last;
+            }
+            $url = $next;
+            if ($n == 5) { $$complete = 0 if $complete; finding("PREVENTIVE UNKNOWN $label: GitHub advisory pagination limit reached") }
+        }
+    }
+    return values %records;
+}
+
+sub distribution_advisory_metadata {
+    my ($id) = @_;
+    my $meta = advisory_json("https://api.osv.dev/v1/vulns/$id");
+    my ($vector) = ref $meta eq 'HASH' ?
+        grep { /^(?:CVSS:|AV:)/ } map { $_->{score} // '' } grep { ref eq 'HASH' } @{$meta->{severity} // []} : ();
+    my $severity = ref $meta eq 'HASH' ? ($meta->{database_specific}{severity} // '') : '';
+    unless ($vector) {
+        my $entries = advisory_json("https://api.github.com/advisories?cve_id=$id&per_page=10");
+        for my $entry (ref $entries eq 'ARRAY' ? @$entries : ()) {
+            next unless ref $entry eq 'HASH' && !$entry->{withdrawn_at} && ($entry->{cve_id} // '') eq $id;
+            $vector = $entry->{cvss_severities}{cvss_v3}{vector_string} || $entry->{cvss}{vector_string} ||
+                $entry->{cvss_severities}{cvss_v4}{vector_string};
+            $severity = $entry->{severity} || $severity;
+            last if $vector;
+        }
+    }
+    return ($severity,$vector);
+}
+
+sub preventive_check {
+    return unless $cfg{CHECK_PREVENTIVE};
+    local $advisory_deadline = time + $cfg{CVE_TIMEOUT};
+    my %products = component_products();
+    my @components = map { component_spec($_) } list('VULNERABILITY_COMPONENTS');
+    my %seen;
+    $seen{"$_->{product}|$_->{path}"} = 1 for @components;
+    my ($listeners,$roots,$web_ports) = exposure_inventory();
+    my @paths = (list(qw(APP_PATHS WEB_ROOTS QUICK_APP_PATHS)), @$roots);
+    push @paths, map { s{/public/?$}{}r } grep { m{/public/?$} } @paths;
+    my %files = component_version_files();
+    for my $path (@paths) {
+        for my $product (qw(nextcloud wordpress espocrm limesurvey gitea)) {
+            next if $seen{"$product|$path"} || ($product eq 'gitea' && $path !~ m{/gitea$});
+            next unless $product eq 'gitea' ? -f $path : -f "$path/$files{$product}[0]";
+            my $c = {product=>$product,path=>$path,version=>'auto',origin=>'unknown',exposure=>'auto',auth=>'unknown',support=>'auto'};
+            push @components, $c;
+            $seen{"$product|$path"} = 1;
+        }
+    }
+    # Inventory packages that may serve publicly reachable applications.
+    # APT origin from the Debian backend is authoritative for the local match.
+    my $installed = capture('dpkg-query','-W','-f=$' . '{db:Status-Status} $' . '{binary:Package} $' . '{Version}\n');
+    if (defined $installed) {
+        for (split /\n/, $installed) {
+            next unless /^installed ([a-z0-9][a-z0-9.+:-]*) (\S+)$/;
+            my ($package,$version) = ($1,$2);
+            my $binary = $package =~ s/:.*//r;
+            my $product = $binary eq 'apache2' ? 'apache' : $binary =~ /^(?:php\d+\.\d+-fpm|libapache2-mod-php\d+\.\d+)$/ ? 'php'
+                : $binary eq 'mariadb-server' ? 'mariadb' : $binary eq 'gitea' ? 'gitea' : undef;
+            next unless $product && !$seen{"$product|$package"} && !$seen{"$product|$binary"};
+            my $origin = $preventive_origins{"$binary $version"} // 'unknown';
+            my $c = {product=>$product,path=>$package,version=>$version,
+                origin=>$origin eq 'Debian' ? 'distribution' : $origin eq 'unknown' ? 'unknown' : 'external',
+                exposure=>'auto',auth=>'unknown',support=>'auto'};
+            next unless exposure_evidence($c,$listeners,$roots,$web_ports) eq 'possible-public';
+            push @components,$c;
+        }
+    } else { finding('PREVENTIVE UNKNOWN installed package inventory unavailable') }
+    finding('PREVENTIVE UNKNOWN no application inventory; configure VULNERABILITY_COMPONENTS') unless @components;
+    my $kev = preventive_kev();
+    finding('PREVENTIVE UNKNOWN CISA KEV missing, stale or unreachable; refresh or verify catalog') unless $kev;
+    my (@rows, %cves, %counts, %coverage);
+    for my $c (@components) {
+        my $name = $c->{product};
+        my $version = component_version($c);
+        my $label = "$name path=" . quoted($c->{path});
+        my $exposure = exposure_evidence($c,$listeners,$roots,$web_ports);
+        unless (defined $version) {
+            $coverage{"$label version=unknown"}=0;
+            finding("PREVENTIVE UNKNOWN $label: determine installed version and configure it"); next;
+        }
+        my $scope = "$label version=$version";
+        $coverage{$scope} = 0;
+        note("Preventive inventory: $label version=" . quoted($version) . " origin=$c->{origin} exposure=$exposure auth=$c->{auth}");
+        my ($repo,$tag,$lifecycle,$package) = @{$products{$name} // [substr($name,7),'v',undef,substr($name,7)]};
+        my ($end,$support_source) = eval { component_support($c,$lifecycle,$version) };
+        if ($end && substr(utc(),0,10) gt $end) {
+            push @rows, {label=>$label,version=>$version,exposure=>$exposure,auth=>$c->{auth},
+                id=>'EOL',severity=>'critical',vector=>'',fix=>'move to a supported release',source=>$support_source,
+                origin=>$c->{origin},priority=>$exposure =~ /public/ ? 'HIGH' : 'MEDIUM'};
+        } elsif (!$end) { finding("PREVENTIVE UNKNOWN $label: security support unverified; check vendor support dates") }
+        else { note("Preventive support: $label through $end source=$support_source") }
+        if ($c->{origin} eq 'distribution' || $c->{path} !~ m{^/}) {
+            finding("PREVENTIVE UNKNOWN $label: enable CHECK_CVE for distribution package coverage") unless $cfg{CHECK_CVE};
+            # Use the suite-aware result rather than comparing package versions
+            # with upstream releases. Enrich only relevant high-priority records.
+            my $binary = $c->{path} =~ s/:.*//r;
+            my @candidates = grep { exists $_->{packages}{$binary} || $_->{source} eq $binary } values %preventive_debian;
+            my $lookups = 0;
+            $coverage{$scope} = $preventive_debian_complete ? 1 : 0;
+            for my $g (sort { ($kev && $kev->{$b->{id}} ? 1 : 0) <=> ($kev && $kev->{$a->{id}} ? 1 : 0)
+                    || ($b->{urgency} eq 'high' ? 1 : 0) <=> ($a->{urgency} eq 'high' ? 1 : 0) || $a->{id} cmp $b->{id} } @candidates) {
+                next unless $g->{id} =~ /\ACVE-\d{4}-\d+\z/;
+                if (++$lookups > 25) { $coverage{$scope}=0; finding("PREVENTIVE UNKNOWN $label: distribution enrichment limit reached"); last }
+                my ($severity,$vector) = eval { distribution_advisory_metadata($g->{id}) };
+                $coverage{$scope}=0 unless $vector;
+                $severity ||= $g->{urgency};
+                my $fix = $g->{line} =~ /patch=UPDATE/ ? 'install the verified distribution security update' : 'check vendor patch status and restrict external access';
+                push @rows, {label=>$label,version=>$version,exposure=>$exposure,auth=>$c->{auth},origin=>$c->{origin},
+                    id=>$g->{id},cve=>$g->{id},severity=>$severity,vector=>$vector // '',action=>$fix,
+                    source=>"https://security-tracker.debian.org/tracker/$g->{id}"};
+                $cves{$g->{id}}=1;
+            }
+            finding("PREVENTIVE UNKNOWN $label: individual distribution CVE metadata unavailable or incomplete")
+                if $cfg{CHECK_CVE} && !$preventive_debian_complete;
+            next;
+        }
+        unless (numeric_version($version)) { finding("PREVENTIVE UNKNOWN $label: upstream version unverified; check package vendor advisories"); next }
+        $coverage{$scope}=1;
+        my @records = eval { component_advisories($repo,$tag,$package,$version,$label,$name,\$coverage{$scope}) };
+        if ($@) {
+            $coverage{$scope}=0;
+            finding("PREVENTIVE UNKNOWN $label: malformed advisory metadata; verify vendor advisory source");
+        }
+        $coverage{$scope}=0 unless @records;
+        for my $v (@records) {
+            $v->{label}=$label; $v->{version}=$version; $v->{auth}=$c->{auth}; $v->{exposure}=$exposure; $v->{origin}=$c->{origin};
+            $cves{$v->{cve}}=1 if $v->{cve};
+            push @rows,$v;
+        }
+        note("Preventive coverage: $label: " . scalar(@records) .
+            ' matching indexed advisories; vendor coverage may be incomplete');
+        finding("PREVENTIVE UNKNOWN $label: no matching indexed records; verify vendor advisory coverage") unless @records;
+        finding("PREVENTIVE UNKNOWN $label: verify vendor/backported fixes (origin=$c->{origin})") unless $c->{origin} eq 'upstream';
+    }
+    my $scores = preventive_epss(sort keys %cves);
+    finding('PREVENTIVE UNKNOWN EPSS unavailable or stale; check FIRST scores') if %cves && (!$scores || keys(%$scores) < keys(%cves));
+    my %rank = (URGENT=>0,HIGH=>1,MEDIUM=>2,LOW=>3,UNKNOWN=>4);
+    for my $v (@rows) {
+        my $known = $kev && $v->{cve} && $kev->{$v->{cve}};
+        my $score = $scores && $v->{cve} ? $scores->{$v->{cve}} : undef;
+        $v->{priority} //= preventive_priority($v,$v->{exposure},$known,$score,$v->{auth});
+        $v->{score} = $score // -1;
+        ++$counts{$v->{priority}};
+        my $fix = $v->{action} // ($v->{fix} ? 'upgrade to vendor-confirmed fixed release ' . quoted($v->{fix}) : 'check vendor fix; restrict access or isolate affected service');
+        $fix = 'upgrade to a supported release' if $v->{id} eq 'EOL';
+        $fix = 'verify vendor package patch; ' . $fix if ($v->{origin} // 'upstream') ne 'upstream';
+        $v->{line} = "$v->{priority} $v->{label} version=" . quoted($v->{version}) . " $v->{id} exposure=$v->{exposure} auth=$v->{auth} origin=" .
+            ($v->{origin} // 'unknown') . ' KEV=' .
+            (!$kev || !$v->{cve} ? 'unknown' : $known ? 'yes' : 'no') . ' EPSS=' . (defined $score ? $score : 'unknown') .
+            " action=$fix source=$v->{source}";
+        note("Preventive detail: $v->{line} severity=" . quoted(substr($v->{severity} // 'unknown',0,40)) .
+            ' vector=' . quoted(substr($v->{vector} // 'unknown',0,180)));
+        if ($v->{exposure} =~ /public/ && !$v->{vector} && $v->{id} ne 'EOL' &&
+                ($known || lc($v->{severity} // '') eq 'critical')) {
+            finding("PREVENTIVE UNKNOWN $v->{label} version=" . quoted($v->{version}) .
+                " $v->{id}: verify Internet exploitability promptly; source=$v->{source}");
+        }
+    }
+    my @priority = sort { $rank{$a->{priority}} <=> $rank{$b->{priority}} || $b->{score} <=> $a->{score} || $a->{line} cmp $b->{line} }
+        grep { $_->{priority} eq 'URGENT' || ($_->{priority} eq 'HIGH' && $_->{exposure} =~ /public/
+            && ($_->{id} eq 'EOL' || $_->{vector} =~ /(?:^|\/)AV:N(?:\/|$)/)) } @rows;
+    # Keep unresolved urgent observations when advisory coverage for the same
+    # installed component/version is temporarily incomplete.
+    my $old = review_state('preventive-urgent')->{entries} // {};
+    my %urgent;
+    for my $v (grep { $_->{priority} eq 'URGENT' } @priority) {
+        my $scope = "$v->{label} version=$v->{version}";
+        $urgent{sha256_hex("$scope $v->{id}")} = {scope=>$scope,label=>$v->{label},line=>$v->{line}};
+    }
+    for my $id (sort keys %$old) {
+        next if exists $urgent{$id};
+        my $previous = $old->{$id};
+        my $uncertain = exists $coverage{$previous->{scope}} && (!$coverage{$previous->{scope}} || !$kev);
+        if (!$uncertain && $previous->{label}) {
+            $uncertain = grep { index($_,"$previous->{label} version=") == 0 && !$coverage{$_} } keys %coverage;
+        }
+        next unless $uncertain;
+        $urgent{$id} = $previous;
+        unshift @priority, {line=>"$previous->{line} (previous urgent finding; refresh incomplete)"};
+        ++$counts{URGENT};
+    }
+    save_review_state('preventive-urgent', {entries=>\%urgent});
+    my $shown = 0;
+    my $unknown = grep { $_->{priority} eq 'UNKNOWN' ||
+        ($_->{priority} eq 'HIGH' && $_->{exposure} =~ /public/ && $_->{id} ne 'EOL' && !$_->{vector}) } @rows;
+    finding("PREVENTIVE UNKNOWN $unknown advisory records need exposure/severity verification; review audit.log") if $unknown;
+    for my $v (@priority) {
+        last if $shown++ >= 8;
+        finding("PREVENTIVE $v->{line}");
+    }
+    note('Preventive priority counts: ' . join(' ', map {"$_=".($counts{$_}//0)} qw(URGENT HIGH MEDIUM LOW UNKNOWN)));
+    finding('PREVENTIVE action required: ' . scalar(@priority) . ' priority findings; full details in audit.log') if @priority;
+    note('Preventive snapshot ' . sha256_hex(join("\n",sort map { $_->{line} } @priority)));
+    note('Preventive urgent unresolved') if $counts{URGENT};
 }
 
 sub check {
@@ -1977,7 +2616,10 @@ sub check {
         web_code_permissions();
         package_check();
         package_update_check();
-        vulnerability_check();
+        if ($cfg{CHECK_PREVENTIVE}) {
+            eval { vulnerability_check(); 1 } or error('Distribution vulnerability check incomplete; verify distribution metadata');
+        } else { vulnerability_check() }
+        preventive_check();
     }
     my $pending = keys(%observed) - keys(%matched);
     note("Finding review: pending=$pending accepted=" . scalar(keys %matched) . " expired=" . scalar(keys %expired));
@@ -1994,7 +2636,7 @@ sub open_mail {
 # the console and findings mail use the bounded presentation below.
 sub concise_report {
     my ($path, $overview_only) = @_;
-    my (%installers, %checks, %vendor, %cves, %login, %uploads, @actions);
+    my (%installers, %checks, %vendor, %cves, %login, %uploads, @actions, @preventive, @preventive_coverage);
     my $fh = input($path);
     my ($header, $totals, $diff, $root, %rows, %counts, %limits, %hidden);
     my @sections = ('Critical', 'Errors', 'Security updates', 'PHP packages', 'Integrity', 'Access', 'Web activity', 'Uploads', 'Other', 'Coverage');
@@ -2002,6 +2644,11 @@ sub concise_report {
         chomp;
         if (/^INFO  security-check /) { $header = $_; next }
         if (/^SUMMARY /) { $totals = $_; next }
+        if (/^WARN  PREVENTIVE (?:URGENT|HIGH) /) { push @preventive, $_; next }
+        if (/^WARN  PREVENTIVE UNKNOWN /) { push @preventive_coverage, $_; next }
+        if (/^WARN  PREVENTIVE action required: (.*)/) { push @actions, "Prevention: $1"; next }
+        if (/^INFO  Preventive detail: /) { next }
+        if ($cfg{CHECK_PREVENTIVE} && /^(?:INFO|WARN)  (?:Debian CVEs:|Additional CVE|Additional KEV|CVE detail:|(?:VULNERABLE|UNVERIFIED) (?:CVE|TEMP)-)/) { next }
         if (/^INFO  Finding review: pending=(\d+) accepted=(\d+) expired=(\d+)/) {
             push @actions, "Reviewable findings: $1 pending, $2 accepted, $3 expired." if $1 || $2;
             push @actions, 'Run security-check.sh --review-findings as root to review the latest full scan.' if $1;
@@ -2094,9 +2741,20 @@ sub concise_report {
         push @actions, "Package review: $cves{VULNERABLE} reported vulnerable, $cves{UNVERIFIED} unverified, $patch.";
     }
     push @actions, "Review incomplete archive checks ($checks{archive})." if $checks{archive};
+    push @actions, "Verify preventive coverage gaps (" . scalar(@preventive_coverage) . "); see audit.log."
+        if @preventive_coverage;
     my @out = ($header // 'security-check', $totals // 'Scan incomplete');
     push @out, 'Warnings count individual checks. Several can refer to the same file.' if $totals && $totals =~ /warnings=[1-9]/;
     push @out, '', 'What to review', map { "- $_" } @actions if @actions;
+    if (@preventive) {
+        my $limit = $overview_only ? 3 : 8;
+        push @out, '', '[Priority preventive actions]', @preventive[0 .. ($#preventive < $limit-1 ? $#preventive : $limit-1)];
+        push @out, 'More priority actions in audit.log' if @preventive > $limit;
+    }
+    if (@preventive_coverage && !$overview_only) {
+        push @out, '', '[Preventive coverage]', @preventive_coverage[0 .. ($#preventive_coverage < 4 ? $#preventive_coverage : 4)];
+        push @out, 'More coverage details in audit.log' if @preventive_coverage > 5;
+    }
     return join("\n", @out) . "\n" if $overview_only;
     if (%vendor) {
         my @top = sort { $vendor{$b} <=> $vendor{$a} || $a cmp $b } keys %vendor;
@@ -2248,9 +2906,11 @@ sub notify_mail {
     }
     my $sha = Digest::SHA->new(256);
     my $fh = input($report);
-    my $cve;
+    my ($cve, $urgent);
     while (<$fh>) {
-        if (/^INFO  CVE snapshot ([a-f0-9]{64})$/) { $sha->add($1); $cve = 1; next }
+        $urgent = 1 if /^INFO  Preventive urgent unresolved$/;
+        if (/^INFO  CVE snapshot ([a-f0-9]{64})$/) { $sha->add($1) unless $cfg{CHECK_PREVENTIVE}; $cve = 1; next }
+        if (/^INFO  Preventive snapshot ([a-f0-9]{64})$/) { $sha->add($1); next }
         next unless /^(?:(?:WARN|ERROR|SUMMARY) |[+-][^+-])/;
         next if /^[+-]([^\t]+)\t/ && $routine_rows{$1};
         # The snapshot covers CVE findings, including those summarized on later scans.
@@ -2259,7 +2919,7 @@ sub notify_mail {
         }
     }
     my $digest = $sha->hexdigest . "  -\n";
-    return if $status && !$cfg{MAIL_REPEAT} && -f $file && contents($file) eq $digest;
+    return if $status && !$urgent && !$cfg{MAIL_REPEAT} && -f $file && contents($file) eq $digest;
     my $attach = $cfg{MAIL_ATTACH} || $cfg{MAIL_MODE} eq 'full';
     my $body = concise_report($report, $cfg{MAIL_MODE} ne 'findings');
     local $SIG{PIPE} = 'IGNORE';
@@ -2291,12 +2951,26 @@ sub notify_mail {
             "Content-Disposition: attachment; filename=\"security-check-$type.txt\"\n",
             "Content-Transfer-Encoding: base64\n\n";
         seek $fh, 0, 0 or fail('Cannot rewind report');
-        my $buffer;
-        while (1) {
-            my $bytes = read $fh, $buffer, 57 * 128;
-            defined $bytes or fail('Cannot read report');
-            last unless $bytes;
-            print $mail encode_base64($buffer) or fail('Mail notification failed');
+        if ($cfg{CHECK_PREVENTIVE}) {
+            # Keep full vulnerability inventories local even when raw report
+            # attachments are enabled. Preserve base64 block boundaries.
+            my $buffer = '';
+            while (<$fh>) {
+                next if /^INFO  (?:Preventive detail:|CVE detail:|CVE snapshot |(?:VULNERABLE|UNVERIFIED) (?:CVE|TEMP)-)/;
+                $buffer .= $_;
+                while (length $buffer >= 57*128) {
+                    print $mail encode_base64(substr($buffer,0,57*128,'')) or fail('Mail notification failed');
+                }
+            }
+            print $mail encode_base64($buffer) if length $buffer;
+        } else {
+            my $buffer;
+            while (1) {
+                my $bytes = read $fh, $buffer, 57 * 128;
+                defined $bytes or fail('Cannot read report');
+                last unless $bytes;
+                print $mail encode_base64($buffer) or fail('Mail notification failed');
+            }
         }
         print $mail "--$boundary--\n";
     }
@@ -2345,11 +3019,52 @@ sub report {
 sub usage {
     print <<'HELP';
 Usage: security-check.sh --quick | --full | --candidate | --review ID
+       security-check.sh --make-baseline [--yes]
        security-check.sh --review-findings | --list-accepted [ID] | --revoke ID
        security-check.sh --approve ID SHA256 | --status | --check-config FILE | --help
 Exit: 0 no warnings/success; 1 findings; 2 incomplete/error; 75 lock busy.
-Candidate is never automatically approved. Review and verify independently.
+--make-baseline requires a trusted host and explicit confirmation or --yes.
+For independent review use --candidate, --review and --approve.
+--review-findings: R selects a directory recursively; F selects a file.
+Full scans include enabled preventive checks from security.ini.
 HELP
+}
+
+sub create_candidate {
+    my ($suffix) = $work =~ /\.([a-zA-Z0-9_]+)\z/;
+    fail('Invalid working directory') unless defined $suffix;
+    $suffix =~ s/_/X/g;
+    my $id = utc('%Y%m%dT%H%M%SZ') . "-$suffix";
+    my $dest = "$work/candidate";
+    snapshot($dest, 'full');
+    fail('Incomplete candidate; not retained') if $errors;
+    my $digest = digest($dest);
+    rename $dest, "$STATE/candidates/$id" or fail('Cannot retain candidate');
+    return ($id, $digest);
+}
+
+sub approve_candidate {
+    my ($id, $approved) = @_;
+    my $dest = "$STATE/candidates/$id";
+    fail('No candidate') unless private_dir($dest);
+    fail('Host mismatch') unless contents("$dest/host") eq "$host\n";
+    fail('Configuration changed since candidate') unless contents("$dest/config.sha256") eq "$config_hash  -\n"
+        && (file_hash($CONFIG) // '') eq $config_hash;
+    fail('Digest mismatch') unless $approved eq digest($dest);
+    if (-f "$STATE/current" && !-l "$STATE/current") {
+        my $old = contents("$STATE/current");
+        my ($previous_id,$previous_digest,@extra) = split ' ', $old;
+        if (defined $previous_digest && !@extra && $previous_id =~ $valid_id && $previous_digest =~ $valid_hash
+            && ($previous_id ne $id || $previous_digest ne $approved)) {
+            write_file("$work/previous", $old);
+            rename "$work/previous", "$STATE/previous" or fail('Cannot retain previous baseline reference');
+        }
+    }
+    write_file("$work/approved", "$id $approved\n");
+    # A failed audit write must leave the active pointer untouched.
+    write_file("$LOG/audit.log", "INFO  approving candidate $id digest=$approved UTC=" . utc() . "\n", '>>');
+    rename "$work/approved", "$STATE/current" or fail('Cannot commit approval');
+    say "Approved $id";
 }
 
 sub main {
@@ -2363,6 +3078,13 @@ sub main {
         return 0;
     }
     fail('Must run as root') if $>;
+    if ($mode eq '--make-baseline') {
+        fail('Usage: --make-baseline [--yes]') unless @_ == 1 || (@_ == 2 && $id eq '--yes');
+        if (@_ == 1) {
+            fail('Baseline creation cancelled') unless review_prompt(
+                'Approve a complete new baseline of this trusted host? Type ACCEPT to continue: ') eq 'accept';
+        }
+    }
     read_config();
     $host = contents('/etc/machine-id');
     chomp $host;
@@ -2392,18 +3114,11 @@ sub main {
         return list_or_revoke($mode, $id) if $mode eq '--list-accepted' || $mode eq '--revoke';
     }
     return report($1) if $mode =~ /^--(quick|full)$/;
-    if ($mode eq '--candidate') {
-        # File::Temp also uses underscores, which candidate IDs cannot contain.
-        my ($suffix) = $work =~ /\.([a-zA-Z0-9_]+)\z/;
-        fail('Invalid working directory') unless defined $suffix;
-        $suffix =~ s/_/X/g;
-        $id = utc('%Y%m%dT%H%M%SZ') . "-$suffix";
-        my $dest = "$work/candidate";
-        snapshot($dest, 'full');
-        fail('Incomplete candidate; not retained') if $errors;
-        my $digest = digest($dest);
-        rename $dest, "$STATE/candidates/$id" or fail('Cannot retain candidate');
-        say "Candidate: $id\nSHA256:    $digest\nNot approved. Review with --review $id";
+    if ($mode eq '--candidate' || $mode eq '--make-baseline') {
+        my ($id, $digest) = create_candidate();
+        say "Candidate: $id\nSHA256:    $digest";
+        if ($mode eq '--make-baseline') { approve_candidate($id, $digest) }
+        else { say "Not approved. Review with --review $id" }
     } elsif ($mode eq '--review' || $mode eq '--approve') {
         my $review = $mode eq '--review';
         fail('Provide valid candidate ID') unless defined $id && $id =~ $valid_id;
@@ -2420,14 +3135,7 @@ sub main {
                 else { say "--- $_ ---"; print contents("$dest/$_") }
             }
         } else {
-            fail('Host mismatch') unless contents("$dest/host") eq "$host\n";
-            fail('Configuration changed since candidate') unless contents("$dest/config.sha256") eq "$config_hash  -\n"
-                && (file_hash($CONFIG) // '') eq $config_hash;
-            fail('Digest mismatch') unless $approved eq $digest;
-            write_file("$work/approved", "$id $digest\n");
-            rename "$work/approved", "$STATE/current" or fail('Cannot commit approval');
-            write_file("$LOG/audit.log", "INFO  approved candidate $id digest=$digest UTC=" . utc() . "\n", '>>');
-            say "Approved $id";
+            approve_candidate($id, $approved);
         }
     } elsif ($mode eq '--status') {
         my $old = baseline();

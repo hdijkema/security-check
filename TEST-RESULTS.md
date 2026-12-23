@@ -1,4 +1,22 @@
-# Testresultaten 1.2.1
+# Test results
+
+## 1.6.4
+
+- Perl and Bash syntax checks, configuration validation and the isolated
+  functional suite.
+- Mocked application version discovery, numeric advisory ranges, public
+  listener exposure, remote critical selection, vendor advisory deduplication,
+  source outage handling and repeated urgent notifications.
+- Recursive directory review count, explicit baseline confirmation, previous
+  baseline retention and failure without changing the active baseline.
+- Advisory network responses in the regression suite were mocked. Separate
+  read-only public example requests successfully reached OSV, GitHub vendor
+  advisories, FIRST EPSS, endoflife.date and the CISA KEV catalog and its
+  official mirror. A public Gitea version query followed GitHub cursor
+  pagination and explicitly reported unsupported advisory ranges.
+  No live assessment of an installed application was performed.
+
+## Earlier results (1.2.1)
 
 Uitgevoerd in een Debian 13 (trixie) geïsoleerde werkomgeving
 op 21 december 2026.

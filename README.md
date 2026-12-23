@@ -2,16 +2,16 @@
 
 **A lightweight Linux security monitoring tool for system administrators.**
 
-security-check monitors changes to important system files, accounts, listening
-ports and application code. It also checks for suspicious processes, web
-application activity and overdue updates, with optional distribution-specific
-vulnerability reporting.
+security-check helps administrators identify preventive security actions,
+including overdue updates, exposed application vulnerabilities and expired
+security support. It also monitors important system files, accounts, listening
+ports, application code, suspicious processes and web application activity.
 
 The tool is designed for Debian, Ubuntu and Linux Mint systems using Perl and Bash,
 APT and the system journal. It runs locally as root and can be scheduled with
 cron. Findings go to a private audit log, with optional HTML reports and email.
 
-The current version is **1.6.3**, licensed under the [Apache License 2.0](LICENSE).
+The current version is **1.6.4**, licensed under the [Apache License 2.0](LICENSE).
 
 ## Contents
 
@@ -243,6 +243,24 @@ ports. Future scans compare their observations against that inventory.
 Create a candidate only after establishing that the host and its configuration
 are trustworthy.
 
+For a host you have already verified, create and approve a complete inventory
+in one operation.
+
+```bash
+sudo security-check.sh --make-baseline
+# Explicit unattended approval on an independently verified host
+sudo security-check.sh --make-baseline --yes
+```
+
+The interactive command requires typing `ACCEPT`. Both variants stop if the
+candidate inventory is incomplete or its configuration changes. They use the
+same full inventory and digest checks as the separate candidate and approval
+commands. The previous candidate remains available and its ID and digest are
+retained in `/var/lib/security-check/previous` for recovery. Restoring a
+candidate requires the corresponding trusted configuration.
+
+For an independently reviewed candidate, use the separate commands below.
+
 ```bash
 sudo security-check.sh --candidate
 ```
@@ -304,6 +322,8 @@ the source and contents of those packages before accepting the group.
 
 | Key | Action |
 |---|---|
+| `R` (group menu) | Select all pending file findings in a directory and every subdirectory, across review groups |
+| `F` (selection menu) | Narrow the selection to an individual file |
 | `L` | List items and optionally narrow the selection to one extension, file or source package |
 | `D` | Inspect individual findings, including available file hashes and permissions |
 | `A` | Accept exact matches without expiry in any review group |
@@ -400,6 +420,7 @@ the scanned files or the configuration.
 | `security-check.sh --quick` | Run the frequent security checks |
 | `security-check.sh --full` | Run all enabled checks |
 | `security-check.sh --candidate` | Create a full candidate inventory |
+| `security-check.sh --make-baseline [--yes]` | Create and explicitly approve a complete baseline on a trusted host |
 | `security-check.sh --review ID` | Inspect a candidate or its differences |
 | `security-check.sh --approve ID SHA256` | Approve the reviewed candidate |
 | `security-check.sh --review-findings` | Review findings from the latest full scan in groups |
@@ -853,7 +874,8 @@ performed when generating links. Check the release and source package on
 the tracker. A package match does not establish that the affected feature
 is enabled or reachable on this host.
 
-The summary shows up to 12 priority rows, or fewer if `CVE_MAX_LINES` is
+In distribution-only mode (`CHECK_PREVENTIVE=0`), the summary shows up to
+12 priority rows, or fewer if `CVE_MAX_LINES` is
 lower. The same budget covers active and resolved findings. Additional KEV
 findings are grouped by source. Totals include all unverified findings.
 The private `audit.log` retains individual entries regardless of display limits.
@@ -865,9 +887,96 @@ external security metadata.
 See the [Debian debsecan manual](https://manpages.debian.org/bookworm/debsecan/debsecan.1.en.html)
 and the [Ubuntu Pro command reference](https://ubuntu.com/pro-client/docs/en/docs/references/commands/).
 
-Package vulnerability coverage is limited to the supported distribution tools.
-Containers, third-party binaries, vendored libraries and dependencies
-installed through Composer, npm, pip, Go or Cargo require additional tools.
+### Preventive monitoring of exposed applications
+
+Preventive mode focuses full scans on critical network exploits affecting the
+configured environment. The default `CHECK_PREVENTIVE=auto` enables it when
+`CHECK_CVE=1` or vulnerability components are configured. Use `1` to enable
+it explicitly or `0` to retain the distribution-only reporting behavior.
+Keep `CHECK_CVE=1` on supported distributions for suite-aware package coverage.
+
+```ini
+CHECK_PREVENTIVE=1
+CHECK_CVE=1
+VULNERABILITY_COMPONENTS=nextcloud|/srv/www/nextcloud|auto|upstream|auto|unknown|auto
+VULNERABILITY_COMPONENTS=apache|apache2|auto|distribution|auto|unknown|unknown
+```
+
+Each repeated `VULNERABILITY_COMPONENTS` entry contains seven fields.
+
+| Field | Values |
+|---|---|
+| Product | `gitea`, `nextcloud`, `espocrm`, `limesurvey`, `wordpress`, `apache`, `php`, `mariadb` or `github:owner/repository` |
+| Installation | Absolute application path or exact dpkg binary package name |
+| Version | `auto` or the verified installed version |
+| Origin | `upstream`, `distribution`, `external`, `unknown` |
+| Exposure | `auto`, `public`, `private`, `unknown` |
+| Authentication | `none`, `required`, `unknown` |
+| Support end | `auto`, `unknown` or a verified vendor date (YYYY-MM-DD) |
+
+Version detection reads known Nextcloud, WordPress, EspoCRM and LimeSurvey
+version metadata as text, uses dpkg for package names, and can read Gitea
+Go build metadata if the Go tool is installed. It never executes application
+code. Verify versions that cannot be detected and set them explicitly.
+Known applications in configured application/web roots and enabled web-server
+document roots are also discovered. Installed Apache, PHP-FPM, MariaDB and
+Gitea packages with relevant listener evidence are inventoried.
+
+Automatic exposure combines non-loopback TCP listeners from `ss`, literal
+Apache/nginx document roots and declared web ports. Custom ports are included
+when declared in the inspected configuration. The result
+`possible-public` signals a potentially reachable service. Firewall rules,
+reverse proxies, NAT, cloud security groups and external reachability require
+independent verification. Override with `public` or `private` when known.
+Authentication and package origin are explicit configuration decisions.
+
+The scanner uses the existing distribution package checks, version queries
+to [OSV](https://google.github.io/osv.dev/post-v1-query/), publicly published
+vendor repository advisories via [GitHub](https://docs.github.com/en/rest/security-advisories/repository-advisories),
+the [CISA KEV catalog](https://www.cisa.gov/known-exploited-vulnerabilities-catalog),
+[FIRST EPSS](https://api.first.org/epss/) and community lifecycle data from
+[endoflife.date](https://endoflife.date/docs/api/v1/). Automatic upstream
+support dates are used for upstream applications and application trees with
+unknown origin; verify the latter against the actual vendor's support policy.
+Distribution and third-party package backports need confirmation from the
+applicable package vendor. Application version queries send public product
+identifiers and versions to the advisory services, and EPSS queries send CVE
+identifiers.
+
+Priority is based on affected version, CVSS network attack vector, critical
+severity (including CVSS 3 base vectors), required privileges, user
+interaction, exposure, KEV and EPSS. `URGENT` highlights critical
+unauthenticated network exposures or known exploitation of exposed network
+vulnerabilities. `HIGH` includes other critical network cases and exposed
+end-of-support releases. `MEDIUM`, `LOW` and `UNKNOWN` remain in the
+local report. EPSS ranks otherwise comparable priority findings. A possible
+public exposure or an external package match is a reason to verify
+applicability promptly.
+
+The concise report selects up to eight urgent/high exposed actions, including
+component, installed version, advisory, remediation and source. Summary mail
+includes up to three priority actions. Detailed records and uncertainty
+about source coverage are kept in the private audit log. Urgent findings are
+repeated even when mail deduplication is enabled, and previous urgent findings
+are retained when advisory coverage for the same component becomes incomplete.
+Full mail attachments omit the detailed preventive and package CVE inventory.
+
+An empty result does not establish vendor coverage. Unknown versions, missing
+or stale KEV/EPSS/support information, unsupported advisory ranges, source
+failures and lookup limits are reported explicitly. OSV repository/tag and
+GitHub advisory coverage varies by project, and this is not a complete vendor
+advisory crawler. The scanner can evaluate common numeric GitHub advisory
+ranges and uses OSV's affected-version queries. For unindexed software, verify
+the vendor's security notices separately. CVE enrichment respects
+`CVE_TIMEOUT`; a stale configured local KEV catalog requires refreshing
+it or removing the override to use the online catalog. The online catalog has
+an [official CISA GitHub mirror](https://github.com/cisagov/kev-data) as fallback.
+
+Containers, vendored dependencies, installation-specific configuration and
+software without reliable version metadata may require separate scanners.
+For a priority finding, confirm reachability and the vendor's applicable fix,
+apply the verified update through normal maintenance or restrict public
+access until a fix is available.
 
 ## Email notifications and logs
 

@@ -74,6 +74,40 @@ my $entry = "CVE-2025-1234\n  installed: binary 1\n             (built from samp
     "  fix is available for the selected suite (other)\n";
 my $group = debsecan_entries($entry, 'bookworm')->{'CVE-2025-1234 sample'};
 die unless classify_cve($group, $pkg, $policy, undef, 0) eq 'UNVERIFIED';
+my $vector = 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H';
+die unless cvss3_critical($vector);
+die unless preventive_priority({severity=>'critical',vector=>$vector},'possible-public',0,0.2,'none') eq 'URGENT';
+die unless preventive_priority({severity=>'critical',vector=>$vector},'public',0,0.2,'required') eq 'HIGH';
+die if preventive_priority({severity=>'critical',vector=> 'CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H'},'public',0,0.2,'none') eq 'URGENT';
+die unless advisory_range('2.3.4','>= 2.0.0, < 2.4.0');
+die if advisory_range('2.4.0','>= 2.0.0, < 2.4.0');
+die if defined advisory_range('2.3.4','~2.3');
+my $component = component_spec("nextcloud|$dir|auto|upstream|auto|required|auto");
+write_file("$dir/version.php", '<?php $OC_VersionString = "30.0.4";');
+die unless component_version($component) eq '30.0.4';
+die unless exposure_evidence($component,['0.0.0.0:443'],[$dir]) eq 'possible-public';
+die unless exposure_evidence($component,[],[$dir]) eq 'unknown';
+write_file("$dir/site.conf", "<VirtualHost *:9443>\nDocumentRoot \"$dir\"\n</VirtualHost>\n");
+my ($webroots,$webports)=web_exposure_config("$dir/site.conf");
+die unless grep { $_ == 9443 } @$webports;
+die unless exposure_evidence($component,['0.0.0.0:9443'],$webroots,$webports) eq 'possible-public';
+{
+    no warnings qw(redefine once);
+    my $followed = 0;
+    local *advisory_json = sub {
+        my ($url,$query,$link) = @_;
+        return {vulns=>[{id=>'GHSA-abcd-efgh-ijkl',aliases=>['CVE-2025-1234'],
+            severity=>[{score=>$vector}], database_specific=>{severity=>'CRITICAL'}}]} if $query;
+        if ($url =~ m{/repos/nextcloud/server/security-advisories\?}) {
+            $$link = 'https://api.github.com/repositories/123/security-advisories?after=abc';
+        } elsif ($url =~ m{/repositories/123/security-advisories\?}) { ++$followed }
+        return [{ghsa_id=>'GHSA-abcd-efgh-ijkl',cve_id=>'CVE-2025-1234',severity=>'critical',
+            cvss=>{vector_string=>$vector},vulnerabilities=>[{package=>{name=>'nextcloud/server'},
+            vulnerable_version_range=>'>= 30.0.0, < 30.0.5',patched_versions=>'30.0.5'}]}];
+    };
+    my @advisories = component_advisories('nextcloud/server','v','nextcloud/server','30.0.4','fixture','nextcloud');
+    die unless @advisories == 1 && $advisories[0]{fix} eq '30.0.5' && $followed == 1;
+}
 $entry =~ s/\(other\)/(bookworm)/;
 $group = debsecan_entries($entry, 'bookworm')->{'CVE-2025-1234 sample'};
 $policy->{binary}{origins}{2} = { 'other-release' => 1 };
@@ -101,6 +135,55 @@ my $report = concise_report($raw);
 die $report unless $report =~ /directories: 1, files: 1, signals: 2/ && $report =~ /example \(1\)/ && $report =~ /private-id/;
 PERL
 echo 'PASS: binary collisions, upload exceptions, polyglots and report grouping'
+# Full preventive reporting uses mocked sources only.
+perl - "$FIXTURE" <<'PERL'
+use strict;
+use warnings;
+no warnings qw(redefine once);
+require './security-check.sh';
+my $dir = shift;
+$main::STATE = "$dir/preventive-state";
+mkdir $main::STATE or die $!;
+my $config = "$dir/preventive.ini";
+write_file($config, "[security-check]\nCHECK_PREVENTIVE=auto\nMAIL_TO=admin\@example.org\n" .
+    "VULNERABILITY_COMPONENTS=nextcloud|$dir|30.0.4|upstream|auto|none|2099-12-31\n");
+load_config($config);
+my $remote = 'CVSS:3.1/AV:N/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H';
+my $local = 'CVSS:3.1/AV:L/AC:L/PR:N/UI:N/S:U/C:H/I:H/A:H';
+my $outage = 0;
+my %saved;
+local *exposure_inventory = sub { (['0.0.0.0:443'],[$dir],[]) };
+local *capture = sub { '' };
+local *preventive_kev = sub { {'CVE-2025-1111'=>1} };
+local *preventive_epss = sub { {'CVE-2025-1111'=>0.9,'CVE-2025-2222'=>0.01} };
+local *review_state = sub { $saved{$_[0]} // {} };
+local *save_review_state = sub { $saved{$_[0]} = $_[1] };
+local *component_advisories = sub {
+    if ($outage) { my $complete = $_[6]; $$complete=0; return () }
+    return ({id=>'CVE-2025-1111',cve=>'CVE-2025-1111',severity=>'critical',vector=>$remote,fix=>'30.0.5',source=>'https://example.org/advisory1'},
+            {id=>'CVE-2025-2222',cve=>'CVE-2025-2222',severity=>'critical',vector=>$local,fix=>'30.0.5',source=>'https://example.org/advisory2'});
+};
+my $raw = "$dir/preventive-report";
+for my $pass (0,1) {
+    $outage = $pass;
+    open my $fh, '>', $raw or die;
+    { local *STDOUT = $fh; preventive_check(); }
+    close $fh or die;
+    my $report=contents($raw);
+    die $report unless $report =~ /WARN  PREVENTIVE URGENT .*CVE-2025-1111/ &&
+        $report =~ /Preventive urgent unresolved/;
+    die $report if $report =~ /WARN  PREVENTIVE (?:URGENT|HIGH) .*CVE-2025-2222/;
+    die $report if !$outage && $report !~ /Preventive detail: HIGH .*CVE-2025-2222/;
+    die $report if $outage && $report !~ /previous urgent finding/;
+    my $brief = concise_report($raw,1);
+    die $brief unless $brief =~ /CVE-2025-1111/ && $brief !~ /CVE-2025-2222/;
+}
+my @mail;
+local *open_mail=sub { push @mail,''; open my $fh,'>',\$mail[-1] or die; return $fh };
+notify_mail(1,'full',$raw) for 1..2;
+die unless @mail == 2;
+PERL
+echo 'PASS: preventive exposure, remote CVE filtering, source outage and repeated urgent email'
 ./install.pl --help >/dev/null
 mkdir -p "$FIXTURE/bin" "$FIXTURE/host"/{etc/logrotate.d,usr/local/sbin,var/lib,var/log}
 perl - "$FIXTURE" > "$FIXTURE/install-output" <<'PERL'
@@ -360,6 +443,7 @@ CHECK_TEMP=0
 CHECK_DPKG=0
 CHECK_UPDATES=0
 CHECK_CVE=0
+CHECK_PREVENTIVE=0
 CONF
 chmod 600 "$CONFIG"
 # Mock unstable host-dependent inventory, keep real manifest hashing,
@@ -469,6 +553,15 @@ has "Approved: $id"
 run 0 --quick
 run 0 --full
 # Per-file integrity review must leave the baseline intact.
+cp "$STATE/current" "$FIXTURE/old-pointer"
+run 2 --make-baseline <<< 'no'
+cmp "$STATE/current" "$FIXTURE/old-pointer"
+run 0 --make-baseline --yes
+read -r id digest < "$STATE/current"
+read -r oldid olddigest < "$FIXTURE/old-pointer"
+[[ $id != "$oldid" && -d $STATE/candidates/$oldid ]]
+cmp "$STATE/previous" "$FIXTURE/old-pointer"
+run 0 --full
 cp "$STATE/current" "$FIXTURE/approved-pointer"
 printf 'reviewed\n' > "$FIXTURE/quick/authorized keys"
 run 1 --full
@@ -618,6 +711,11 @@ echo '<?php echo "installer";' > "$ext/Alpha/install.php"
 echo '<?php eval($fixture);' > "$ext/Beta/install.php"
 run 1 --full
 has '4 pending'
+run 0 --review-findings <<< "$(printf 'r\n%s\na\nno\nq' "$ext")"
+has '4 findings in selected directory tree'
+has 'Type ACCEPT to accept 4 findings'
+run 0 --review-findings <<< "$(printf 'r\n%s\nf\n1\na\nno\nq' "$ext")"
+has 'Type ACCEPT to accept 2 findings'
 run 0 --review-findings <<< $'1\nl\n\nd\na\nno\nq'
 has 'Alpha (2)'
 has 'Beta (2)'
@@ -630,7 +728,7 @@ has 'Upload changed'
 run 0 --list-accepted
 has 'No accepted findings'
 run 1 --full
-run 0 --review-findings <<< $'1\na\nACCEPT'
+run 0 --review-findings <<< "$(printf 'r\n%s\na\nACCEPT' "$ext")"
 has 'Accepted batch'
 run 0 --list-accepted
 has 'count=4'
@@ -1033,6 +1131,10 @@ has 'Approved baseline invalid'
 mv "$FIXTURE/ss" "$FIXTURE/ss.off"
 run 2 --candidate
 has 'Incomplete candidate'
+cp "$STATE/current" "$FIXTURE/before-failed-baseline"
+run 2 --make-baseline --yes
+has 'Incomplete candidate'
+cmp "$STATE/current" "$FIXTURE/before-failed-baseline"
 # Insecure config rejected.
 chmod 666 "$CONFIG"
 run 2 --quick
